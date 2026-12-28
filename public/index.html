@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>phoenixChat — 轻量极速、无 Nitro 限制的聊天与语音平台</title>
+  <meta name="description" content="phoenixChat 是一款可自托管的轻量级 Discord 替代品，支持全局通用自制表情包、无字数限制、大文件传输以及低延迟语音、视频和高清屏幕共享。" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='1' x2='1' y2='0'%3E%3Cstop offset='0%25' stop-color='%23ea580c'/%3E%3Cstop offset='65%25' stop-color='%23f97316'/%3E%3Cstop offset='100%25' stop-color='%23facc15'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%2318181b'/%3E%3Cpath fill='url(%23g)' d='M33 10c2 9-6 14-4 21 3-3 6-6 7-11 6 5 10 14 9 23-1 9-7 15-15 15-9 0-16-7-16-16 0-10 8-17 11-25 2-3 4-6 8-7z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <!-- ==================== AUTH SCREEN ==================== -->
+  <div id="auth-screen" class="auth-screen">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="phoenix-logo">
+          <svg viewBox="0 0 64 64" width="38" height="38" aria-hidden="true">
+            <defs>
+              <linearGradient id="phxGrad" x1="0" y1="1" x2="1" y2="0">
+                <stop offset="0%" stop-color="#ea580c" />
+                <stop offset="60%" stop-color="#f97316" />
+                <stop offset="100%" stop-color="#facc15" />
+              </linearGradient>
+            </defs>
+            <path fill="url(#phxGrad)" d="M33 6c2 10-7 16-5 24 3-3 7-7 8-12 7 6 12 16 11 26-1 10-8 18-17 18-11 0-19-8-19-19 0-12 9-20 13-29 2-4 5-7 9-8z" />
+            <path fill="#fef08a" d="M32 32c3 5 6 9 5 15-1 5-4 8-8 8-5 0-8-4-8-9 0-6 5-9 11-14z" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="auth-title">phoenixChat</h1>
+          <p class="auth-subtitle">轻量极速 · 全局自制表情 · 无字数限制 · 免费语音与屏幕共享</p>
+        </div>
+      </div>
+
+      <div class="auth-tabs" role="tablist">
+        <button id="tab-login" class="auth-tab active" type="button">登录</button>
+        <button id="tab-register" class="auth-tab" type="button">注册新账号</button>
+      </div>
+
+      <form id="auth-form" class="auth-form">
+        <div class="field">
+          <label for="auth-username">用户名 (英文/数字)</label>
+          <input id="auth-username" type="text" placeholder="例如: alex_01" autocomplete="username" required />
+        </div>
+        <div id="field-display-name" class="field hidden">
+          <label for="auth-display-name">显示昵称</label>
+          <input id="auth-display-name" type="text" placeholder="好友看到的昵称，支持中文" />
+        </div>
+        <div class="field">
+          <label for="auth-password">密码</label>
+          <input id="auth-password" type="password" placeholder="至少 4 位" autocomplete="current-password" required />
+        </div>
+        <div id="auth-error" class="form-error hidden"></div>
+        <button id="auth-submit" class="btn btn-primary btn-full" type="submit">进入 phoenixChat</button>
+      </form>
+
+      <div class="auth-perks">
+        <span>✓ 零 Nitro 付费墙</span>
+        <span>✓ 自制表情跨服通用</span>
+        <span>✓ 100MB 传图/传文件</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MAIN APP ==================== -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- 1. Server Rail -->
+    <nav class="server-rail" aria-label="服务器列表">
+      <button id="btn-home-dm" class="rail-item rail-home" title="私信与好友">
+        <svg viewBox="0 0 64 64" width="28" height="28" aria-hidden="true">
+          <path fill="currentColor" d="M33 6c2 10-7 16-5 24 3-3 7-7 8-12 7 6 12 16 11 26-1 10-8 18-17 18-11 0-19-8-19-19 0-12 9-20 13-29 2-4 5-7 9-8z" />
+        </svg>
+      </button>
+      <div class="rail-divider"></div>
+      <div id="server-list" class="server-list"></div>
+      <button id="btn-add-server" class="rail-item rail-add" title="创建或加入服务器">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+          <line x1="12" y1="5" x2="12" y2="19"></line>
+          <line x1="5" y1="12" x2="19" y2="12"></line>
+        </svg>
+      </button>
+    </nav>
+
+    <!-- 2. Channel / DM Sidebar -->
+    <aside class="channel-sidebar">
+      <header class="sidebar-header">
+        <div id="sidebar-title" class="sidebar-title">Phoenix HQ</div>
+        <div class="sidebar-header-actions">
+          <button id="btn-invite-share" class="icon-btn" title="邀请好友 / 局域网联机地址">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+              <circle cx="8.5" cy="7" r="4"></circle>
+              <line x1="20" y1="8" x2="20" y2="14"></line>
+              <line x1="23" y1="11" x2="17" y2="11"></line>
+            </svg>
+          </button>
+          <button id="btn-new-channel" class="icon-btn" title="新建频道">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div id="sidebar-scroll" class="sidebar-scroll">
+        <!-- Populated dynamically: channels or DMs -->
+      </div>
+
+      <!-- Active Voice Status Bar -->
+      <div id="voice-status-bar" class="voice-status-bar hidden">
+        <div class="voice-status-top">
+          <div>
+            <div class="voice-connected-label">● 语音已连接</div>
+            <div id="voice-channel-label" class="voice-channel-name">开黑语音 1</div>
+          </div>
+          <div class="voice-mini-actions">
+            <button id="btn-voice-stage-toggle" class="icon-btn" title="展开/收起视频与屏幕共享画面">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+                <line x1="8" y1="21" x2="16" y2="21"></line>
+                <line x1="12" y1="17" x2="12" y2="21"></line>
+              </svg>
+            </button>
+            <button id="btn-voice-disconnect" class="icon-btn danger" title="断开语音">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"></path>
+                <line x1="23" y1="1" x2="1" y2="23"></line>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="voice-controls-row">
+          <button id="btn-toggle-cam" class="voice-pill-btn" title="开关摄像头">📷 视频</button>
+          <button id="btn-toggle-screen" class="voice-pill-btn" title="高清屏幕共享 (免 Nitro)">🖥️ 共享屏幕</button>
+        </div>
+      </div>
+
+      <!-- User Panel -->
+      <div class="user-panel">
+        <button id="btn-open-profile" class="user-panel-info" title="编辑个人资料与状态">
+          <div id="me-avatar" class="avatar avatar-sm"></div>
+          <div class="user-panel-text">
+            <div id="me-display-name" class="user-panel-name">用户</div>
+            <div id="me-custom-status" class="user-panel-sub">在线</div>
+          </div>
+        </button>
+        <div class="user-panel-controls">
+          <button id="btn-mute" class="icon-btn" title="麦克风静音">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+              <line x1="12" y1="19" x2="12" y2="23"></line>
+              <line x1="8" y1="23" x2="16" y2="23"></line>
+            </svg>
+          </button>
+          <button id="btn-deafen" class="icon-btn" title="关闭扬声器">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 18v-6a9 9 0 0 1 18 0v6"></path>
+              <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"></path>
+            </svg>
+          </button>
+          <button id="btn-emoji-studio" class="icon-btn" title="全局自制表情包工坊">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"></circle>
+              <path d="M8 14s1.5 2 4 2 4-2 4-2"></path>
+              <line x1="9" y1="9" x2="9.01" y2="9"></line>
+              <line x1="15" y1="9" x2="15.01" y2="9"></line>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 3. Main Chat + Voice Stage -->
+    <main class="main-stage">
+      <header class="chat-header">
+        <div class="chat-header-left">
+          <span id="chat-channel-icon" class="channel-hash">#</span>
+          <h2 id="chat-channel-name" class="chat-channel-name">欢迎大厅</h2>
+          <span id="chat-channel-topic" class="chat-channel-topic"></span>
+        </div>
+        <div class="chat-header-right">
+          <div class="search-box">
+            <input id="input-search-messages" type="search" placeholder="搜索本频道消息..." />
+          </div>
+          <button id="btn-pins" class="icon-btn" title="置顶消息">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 17v5"></path>
+              <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
+            </svg>
+          </button>
+          <button id="btn-toggle-members" class="icon-btn active" title="显示/隐藏成员列表">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+              <circle cx="9" cy="7" r="4"></circle>
+              <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+              <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Voice / Video / Screen Share Stage -->
+      <section id="voice-stage" class="voice-stage hidden" aria-label="语音与视频通话">
+        <div class="voice-stage-header">
+          <span id="voice-stage-title">🔊 语音房间</span>
+          <div class="voice-stage-actions">
+            <button id="btn-stage-cam" class="btn btn-sm">📷 摄像头</button>
+            <button id="btn-stage-screen" class="btn btn-sm">🖥️ 共享屏幕</button>
+            <button id="btn-stage-leave" class="btn btn-sm btn-danger">挂断</button>
+            <button id="btn-stage-minimize" class="icon-btn" title="收起画面">✕</button>
+          </div>
+        </div>
+        <div id="voice-video-grid" class="voice-video-grid"></div>
+      </section>
+
+      <!-- Search / Pins Drawer -->
+      <div id="side-drawer" class="side-drawer hidden">
+        <div class="side-drawer-header">
+          <span id="side-drawer-title">置顶消息</span>
+          <button id="btn-close-drawer" class="icon-btn">✕</button>
+        </div>
+        <div id="side-drawer-body" class="side-drawer-body"></div>
+      </div>
+
+      <!-- Messages Feed -->
+      <div id="messages-container" class="messages-container">
+        <button id="btn-load-more" class="btn btn-ghost btn-load-more hidden">加载更早的消息</button>
+        <div id="messages-list" class="messages-list"></div>
+      </div>
+
+      <!-- Composer -->
+      <div class="composer-wrap">
+        <!-- Autocomplete popup for :emoji: -->
+        <div id="emoji-autocomplete" class="emoji-autocomplete hidden"></div>
+
+        <!-- Emoji Picker Popover -->
+        <div id="emoji-picker" class="emoji-picker hidden">
+          <div class="emoji-picker-header">
+            <div class="emoji-picker-tabs">
+              <button id="ep-tab-custom" class="ep-tab active" type="button">自制表情 (全服通用)</button>
+              <button id="ep-tab-unicode" class="ep-tab" type="button">常用 Emoji</button>
+            </div>
+            <button id="ep-btn-upload" class="btn btn-xs btn-primary" type="button">+ 上传表情</button>
+          </div>
+          <div class="emoji-picker-search">
+            <input id="ep-search" type="text" placeholder="搜索表情名称..." />
+          </div>
+          <div id="ep-grid" class="emoji-picker-grid"></div>
+        </div>
+
+        <div id="reply-bar" class="reply-bar hidden">
+          <span>正在回复 <strong id="reply-author"></strong></span>
+          <button id="btn-cancel-reply" class="icon-btn" type="button">✕</button>
+        </div>
+
+        <div id="pending-attachments" class="pending-attachments hidden"></div>
+
+        <div class="composer-box">
+          <input id="file-upload-input" type="file" multiple hidden />
+          <button id="btn-attach-file" class="composer-icon-btn" type="button" title="上传图片、视频或任意文件 (最大 100MB)">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <circle cx="12" cy="12" r="10"></circle>
+              <line x1="12" y1="8" x2="12" y2="16"></line>
+              <line x1="8" y1="12" x2="16" y2="12"></line>
+            </svg>
+          </button>
+
+          <textarea id="message-input" rows="1" placeholder="在 #欢迎大厅 发消息...（支持任意字数、Markdown、粘贴截图、输入 : 使用全局自制表情）"></textarea>
+
+          <div class="composer-right">
+            <span id="char-counter" class="char-counter hidden"></span>
+            <button id="btn-toggle-emoji-picker" class="composer-icon-btn" type="button" title="全局自制表情包 & Emoji">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10"></circle>
+                <path d="M8 14s1.5 2 4 2 4-2 4-2"></path>
+                <line x1="9" y1="9" x2="9.01" y2="9"></line>
+                <line x1="15" y1="9" x2="15.01" y2="9"></line>
+              </svg>
+            </button>
+            <button id="btn-send-message" class="btn-send" type="button" title="发送 (Enter)">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="22" y1="2" x2="11" y2="13"></line>
+                <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="typing-indicator" class="typing-indicator"></div>
+      </div>
+    </main>
+
+    <!-- 4. Right Members Sidebar -->
+    <aside id="members-sidebar" class="members-sidebar">
+      <div id="members-list" class="members-list"></div>
+    </aside>
+  </div>
+
+  <!-- ==================== MODALS ==================== -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="modal-box" class="modal-box" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h3 id="modal-title">标题</h3>
+        <button id="modal-close" class="icon-btn" type="button">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox -->
+  <div id="lightbox" class="lightbox hidden">
+    <img id="lightbox-img" alt="预览大图" />
+  </div>
+
+  <!-- Hidden audio sink for remote WebRTC audio streams -->
+  <div id="remote-audio-container" class="hidden"></div>
+
+  <!-- Toast notifications -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
