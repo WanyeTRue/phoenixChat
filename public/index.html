@@ -121,6 +121,8 @@
             <div id="voice-channel-label" class="voice-channel-name">语音频道</div>
           </div>
           <div class="voice-mini-actions">
+            <button id="btn-soundboard" class="icon-btn" title="免费语音音效板 (全频道可听)">🎵</button>
+            <button id="btn-voice-settings" class="icon-btn" title="语音与麦克风设置 (设备/灵敏度/按键说话)">⚙️</button>
             <button id="btn-voice-stage-toggle" class="icon-btn" title="展开/收起视频与屏幕共享画面">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="2" y="3" width="20" height="14" rx="2"></rect>
@@ -179,14 +181,20 @@
     </aside>
 
     <!-- 3. Main Chat + Friends + Voice Stage -->
-    <main class="main-stage">
+    <main id="main-stage" class="main-stage">
+      <div id="drop-overlay" class="drop-overlay hidden">
+        <div class="drop-overlay-box">📎 松开鼠标即可上传文件（单文件最大 100MB）</div>
+      </div>
+
       <header class="chat-header">
         <div class="chat-header-left">
+          <button id="btn-mobile-menu" class="icon-btn mobile-only" title="打开频道列表">☰</button>
           <span id="chat-channel-icon" class="channel-hash">👥</span>
           <h2 id="chat-channel-name" class="chat-channel-name">好友</h2>
           <span id="chat-channel-topic" class="chat-channel-topic"></span>
         </div>
         <div class="chat-header-right">
+          <button id="btn-quick-switcher" class="icon-btn" title="快速跳转频道/好友 (Ctrl+K)">⌘</button>
           <button id="btn-dm-call" class="btn btn-sm btn-primary hidden" title="发起 1 对 1 语音/视频通话">📞 语音通话</button>
           <div id="search-box-wrap" class="search-box">
             <input id="input-search-messages" type="search" placeholder="搜索本频道消息..." />
@@ -213,6 +221,8 @@
         <div class="voice-stage-header">
           <span id="voice-stage-title">🔊 语音房间</span>
           <div class="voice-stage-actions">
+            <button id="btn-stage-soundboard" class="btn btn-sm">🎵 音效板</button>
+            <button id="btn-stage-settings" class="btn btn-sm">⚙️ 语音设置</button>
             <button id="btn-stage-cam" class="btn btn-sm">📷 摄像头</button>
             <button id="btn-stage-screen" class="btn btn-sm">🖥️ 共享屏幕</button>
             <button id="btn-stage-leave" class="btn btn-sm btn-danger">挂断</button>

@@ -1,5 +1,6 @@
 import { escapeHtml, renderMarkdown, formatFileSize, formatTime } from './markdown.js';
 import { VoiceManager } from './voice.js';
+import { sounds } from './sounds.js';
 
 const UNICODE_EMOJIS = [
   '🔥','😂','🤣','😭','😍','🥰','😎','🤔','👍','👎','👏','🙌','🙏','❤️','🧡','💛','💚','💙','✨','🎉',
@@ -313,16 +314,44 @@ function handleWsEvent(data) {
       openIncomingCallModal(data.channelId, data.caller);
       break;
 
-    case 'message_create':
+    case 'message_create': {
+      const isMe = data.message.author_id === state.me?.id;
+      const mentionedMe = !isMe && (
+        data.message.content.includes('@everyone') ||
+        data.message.content.includes('@here') ||
+        (state.me?.username && data.message.content.toLowerCase().includes(`@${state.me.username.toLowerCase()}`))
+      );
+
       if (data.message.channel_id === state.currentChannelId) {
         if (!state.messages.find(m => m.id === data.message.id)) {
           state.messages.push(data.message);
           renderMessages(true);
         }
+        if (!isMe && (document.hidden || mentionedMe)) {
+          mentionedMe ? sounds.mentionPing() : sounds.messagePop();
+        }
       } else {
         state.unreadChannels.add(data.message.channel_id);
         renderSidebar();
+        updateUnreadTitle();
+        if (!isMe) {
+          mentionedMe ? sounds.mentionPing() : sounds.messagePop();
+        }
       }
+
+      if (!isMe && document.hidden && Notification.permission === 'granted') {
+        try {
+          new Notification(`${data.message.author.display_name} · phoenixChat`, {
+            body: data.message.content.slice(0, 100) || '[附件]'
+          });
+        } catch {}
+      }
+      break;
+    }
+
+    case 'voice_soundboard':
+      sounds.playSoundboard(data.soundId);
+      toast(`🎵 ${data.fromName} 播放了音效「${data.label || data.soundId}」`);
       break;
 
     case 'message_update':
@@ -707,7 +736,12 @@ function renderSidebar() {
           list.className = 'voice-member-list';
           for (const vm of roomMembers) {
             const row = document.createElement('div');
-            row.className = `voice-member-row${vm.speaking ? ' speaking' : ''}`;
+            const isSelf = vm.userId === state.me?.id;
+            const liveSpeaking = voice.channelId === ch.id
+              ? (isSelf ? voice.localSpeaking : Boolean(voice.peers.get(vm.userId)?.speaking))
+              : Boolean(vm.speaking);
+            row.className = `voice-member-row${liveSpeaking ? ' speaking' : ''}`;
+            row.dataset.voiceUid = vm.userId;
             const badges = `${vm.screen ? '🖥️' : ''}${vm.video ? '📷' : ''}${vm.muted ? '🔇' : ''}${vm.deafened ? '🔕' : ''}`;
             row.innerHTML = `
               ${renderAvatarHtml({ id: vm.userId, display_name: vm.display_name, avatar_url: vm.avatar_url, avatar_color: vm.avatar_color }, 'avatar-xs', false)}
@@ -1230,11 +1264,51 @@ async function sendCurrentMessage() {
 $('btn-send-message').addEventListener('click', sendCurrentMessage);
 $('btn-cancel-reply').addEventListener('click', () => { state.replyTo = null; renderReplyBar(); });
 
-// ==================== :EMOJI: AUTOCOMPLETE & UNIVERSAL PICKER ====================
+// ==================== :EMOJI: & @MENTION AUTOCOMPLETE + UNIVERSAL PICKER ====================
 function updateEmojiAutocomplete() {
   const ac = $('emoji-autocomplete');
   const pos = msgInput.selectionStart;
   const before = msgInput.value.slice(0, pos);
+
+  // 1. Check @mention autocomplete
+  const mentionMatch = before.match(/(?:^|\s)@([a-z0-9_.\u4e00-\u9fa5-]{0,24})$/i);
+  if (mentionMatch) {
+    const q = mentionMatch[1].toLowerCase();
+    const candidates = [
+      { key: 'everyone', label: '@everyone', sub: '通知服务器所有成员' },
+      { key: 'here', label: '@here', sub: '通知当前在线成员' },
+      ...state.members.map(m => ({ key: m.username, label: `@${m.username}`, sub: m.display_name, user: m }))
+    ].filter(c => !q || c.key.toLowerCase().includes(q) || c.sub.toLowerCase().includes(q)).slice(0, 8);
+
+    if (!candidates.length) {
+      ac.classList.add('hidden');
+      return;
+    }
+    ac.classList.remove('hidden');
+    ac.innerHTML = candidates.map((c, i) => `
+      <button type="button" class="emoji-ac-item${i === 0 ? ' selected' : ''}" data-ac-mention="${escapeHtml(c.key)}">
+        <span>${c.user ? renderAvatarHtml(c.user, 'avatar-xs', false) : '📢'}</span>
+        <strong>${escapeHtml(c.label)}</strong>
+        <span style="margin-left:auto;font-size:11.5px;color:var(--text-muted)">${escapeHtml(c.sub)}</span>
+      </button>
+    `).join('');
+
+    ac.querySelectorAll('.emoji-ac-item').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.acMention;
+        const tokenStart = pos - mentionMatch[1].length - 1;
+        msgInput.value = `${msgInput.value.slice(0, tokenStart)}@${key} ${msgInput.value.slice(pos)}`;
+        const nextPos = tokenStart + key.length + 2;
+        msgInput.setSelectionRange(nextPos, nextPos);
+        msgInput.focus();
+        ac.classList.add('hidden');
+        autoResizeInput();
+      });
+    });
+    return;
+  }
+
+  // 2. Check :custom_emoji: autocomplete
   const match = before.match(/:([a-z0-9_\u4e00-\u9fa5-]{1,24})$/i);
   if (!match) {
     ac.classList.add('hidden');
@@ -1438,6 +1512,15 @@ $('modal-backdrop').addEventListener('click', (e) => {
 });
 
 function openIncomingCallModal(channelId, caller) {
+  sounds.ringOnce();
+  const ringTimer = setInterval(() => {
+    if ($('modal-backdrop').classList.contains('hidden')) {
+      clearInterval(ringTimer);
+      return;
+    }
+    sounds.ringOnce();
+  }, 1900);
+
   openModal('📞 收到语音/视频来电', `
     <div style="text-align:center;padding:10px 0;">
       ${renderAvatarHtml(caller, 'avatar-lg', false)}
@@ -1448,8 +1531,9 @@ function openIncomingCallModal(channelId, caller) {
       <button id="m-call-accept" class="btn btn-primary" style="flex:2" type="button">接听通话</button>
     </div>
   `, (body) => {
-    body.querySelector('#m-call-decline').addEventListener('click', closeModal);
+    body.querySelector('#m-call-decline').addEventListener('click', () => { clearInterval(ringTimer); closeModal(); });
     body.querySelector('#m-call-accept').addEventListener('click', async () => {
+      clearInterval(ringTimer);
       closeModal();
       await loadDms();
       await selectChannel({ id: channelId, name: caller.display_name, type: 'dm', topic: `@${caller.username}` });
@@ -1983,3 +2067,209 @@ if (state.token) {
 } else {
   checkAuthInviteBanner();
 }
+
+// ==================== POWER-UP FEATURES: VOICE SETTINGS, SOUNDBOARD, CTRL+K, DRAG-DROP, MOBILE, NOTIFICATIONS ====================
+function updateUnreadTitle() {
+  const count = state.unreadChannels.size;
+  document.title = count > 0 ? `(${count}) phoenixChat` : 'phoenixChat — 轻量极速、无 Nitro 限制的聊天与语音平台';
+}
+
+window.addEventListener('focus', () => {
+  if (state.currentChannelId) {
+    state.unreadChannels.delete(state.currentChannelId);
+    updateUnreadTitle();
+  }
+});
+
+// Mobile hamburger menu drawer
+$('btn-mobile-menu')?.addEventListener('click', () => {
+  $('app-shell').classList.toggle('mobile-nav-open');
+});
+$('main-stage')?.addEventListener('click', (e) => {
+  if ($('app-shell').classList.contains('mobile-nav-open') && !e.target.closest('#btn-mobile-menu')) {
+    $('app-shell').classList.remove('mobile-nav-open');
+  }
+});
+
+// Drag & Drop File Upload anywhere on chat area
+let dragCounter = 0;
+const mainStage = $('main-stage');
+const dropOverlay = $('drop-overlay');
+if (mainStage && dropOverlay) {
+  mainStage.addEventListener('dragenter', (e) => {
+    if (!state.currentChannelId) return;
+    if (e.dataTransfer?.types?.includes('Files')) {
+      dragCounter++;
+      dropOverlay.classList.remove('hidden');
+    }
+  });
+  mainStage.addEventListener('dragover', (e) => {
+    if (!state.currentChannelId) return;
+    if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+  });
+  mainStage.addEventListener('dragleave', () => {
+    dragCounter = Math.max(0, dragCounter - 1);
+    if (dragCounter === 0) dropOverlay.classList.add('hidden');
+  });
+  mainStage.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    dragCounter = 0;
+    dropOverlay.classList.add('hidden');
+    if (!state.currentChannelId) return;
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (files.length) await uploadSelectedFiles(files);
+  });
+}
+
+// Voice & Audio Settings Modal (Mic/Cam/Speaker, Live Meter, Noise Gate, Push-to-Talk, UI Sounds)
+async function openVoiceSettingsModal() {
+  const devs = await voice.listDevices();
+  const micOpts = devs.mics.map(d => `<option value="${escapeHtml(d.deviceId)}" ${voice.selectedMicId === d.deviceId ? 'selected' : ''}>${escapeHtml(d.label || '默认麦克风')}</option>`).join('');
+  const camOpts = devs.cams.map(d => `<option value="${escapeHtml(d.deviceId)}" ${voice.selectedCamId === d.deviceId ? 'selected' : ''}>${escapeHtml(d.label || '默认摄像头')}</option>`).join('');
+  const spkOpts = devs.speakers.map(d => `<option value="${escapeHtml(d.deviceId)}" ${voice.selectedSpeakerId === d.deviceId ? 'selected' : ''}>${escapeHtml(d.label || '默认扬声器')}</option>`).join('');
+
+  openModal('⚙️ 语音与音效设置', `
+    <div class="field">
+      <label>实时麦克风音量检测（说话时变绿即代表头像会亮起）</label>
+      <div class="mic-meter-track"><div id="mic-live-meter-fill" class="mic-meter-fill"></div></div>
+    </div>
+    <div class="field">
+      <label>语音激活灵敏度 / 噪声门限（调高可过滤键盘/风扇杂音，当前: <span id="vad-val">${Math.round(voice.vadThreshold * 1000)}</span>）</label>
+      <input id="m-vad-slider" type="range" min="0.008" max="0.12" step="0.004" value="${voice.vadThreshold}" />
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+      <input id="m-ptt-check" type="checkbox" ${voice.pttMode ? 'checked' : ''} /> 🎙️ 按键说话模式（按住键盘 <code>V</code> 键才开麦）
+    </label>
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+      <input id="m-sounds-check" type="checkbox" ${sounds.enabled ? 'checked' : ''} /> 🔔 开启进入语音 / 消息 / 静音提示音效
+    </label>
+    <div class="field">
+      <label>麦克风输入设备</label>
+      <select id="m-mic-sel"><option value="">系统默认</option>${micOpts}</select>
+    </div>
+    <div class="field">
+      <label>扬声器输出设备</label>
+      <select id="m-spk-sel"><option value="">系统默认</option>${spkOpts}</select>
+    </div>
+    <div class="field">
+      <label>摄像头设备</label>
+      <select id="m-cam-sel"><option value="">系统默认</option>${camOpts}</select>
+    </div>
+    ${'Notification' in window && Notification.permission !== 'granted' ? `<button id="m-req-notif" class="btn btn-ghost btn-sm" type="button">🔔 开启浏览器桌面消息通知</button>` : ''}
+  `, (body) => {
+    body.querySelector('#m-vad-slider').addEventListener('input', (e) => {
+      voice.setVadThreshold(e.target.value);
+      body.querySelector('#vad-val').textContent = Math.round(Number(e.target.value) * 1000);
+    });
+    body.querySelector('#m-ptt-check').addEventListener('change', (e) => {
+      voice.setPttMode(e.target.checked);
+      toast(e.target.checked ? '已切换为「按住 V 键说话」模式' : '已切换为「自动语音激活」模式');
+    });
+    body.querySelector('#m-sounds-check').addEventListener('change', (e) => {
+      sounds.setEnabled(e.target.checked);
+      if (e.target.checked) sounds.messagePop();
+    });
+    body.querySelector('#m-mic-sel').addEventListener('change', (e) => voice.setAudioDevices({ micId: e.target.value }));
+    body.querySelector('#m-spk-sel').addEventListener('change', (e) => voice.setAudioDevices({ speakerId: e.target.value }));
+    body.querySelector('#m-cam-sel').addEventListener('change', (e) => voice.setAudioDevices({ camId: e.target.value }));
+    body.querySelector('#m-req-notif')?.addEventListener('click', async () => {
+      const perm = await Notification.requestPermission();
+      toast(perm === 'granted' ? '已开启桌面消息通知' : '未授予桌面通知权限');
+    });
+  });
+}
+
+$('btn-voice-settings')?.addEventListener('click', openVoiceSettingsModal);
+$('btn-stage-settings')?.addEventListener('click', openVoiceSettingsModal);
+
+// Free Voice Soundboard Modal (Zero Nitro!)
+const SOUNDBOARD_ITEMS = [
+  { id: 'fanfare', label: '🎺 胜利号角' },
+  { id: 'rimshot', label: '🥁 咚咚嚓' },
+  { id: 'powerup', label: '⚡ 燃起来' },
+  { id: 'boing', label: '😂 滑稽弹跳' },
+  { id: 'alert', label: '🚨 紧急警报' },
+  { id: 'sad', label: '😢 悲伤长号' }
+];
+
+function openSoundboardModal() {
+  if (!voice.channelId) {
+    toast('请先加入一个语音频道再使用音效板');
+    return;
+  }
+  const btns = SOUNDBOARD_ITEMS.map(s => `
+    <button type="button" class="soundboard-btn" data-sb-id="${s.id}" data-sb-label="${escapeHtml(s.label)}">${s.label}</button>
+  `).join('');
+
+  openModal('🎵 免费语音音效板（全频道所有人都能听到）', `
+    <div class="soundboard-grid">${btns}</div>
+  `, (body) => {
+    body.querySelectorAll('[data-sb-id]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        sendWs({
+          type: 'voice_soundboard',
+          channelId: voice.channelId,
+          soundId: btn.dataset.sbId,
+          label: btn.dataset.sbLabel
+        });
+      });
+    });
+  });
+}
+
+$('btn-soundboard')?.addEventListener('click', openSoundboardModal);
+$('btn-stage-soundboard')?.addEventListener('click', openSoundboardModal);
+
+// Quick Switcher (Ctrl+K / Cmd+K)
+function openQuickSwitcherModal() {
+  openModal('⌘ 快速跳转（Ctrl + K）', `
+    <input id="qs-input" type="text" placeholder="输入服务器、频道或好友名称..." autofocus />
+    <div id="qs-results" style="display:flex;flex-direction:column;gap:4px;max-height:300px;overflow-y:auto;"></div>
+  `, (body) => {
+    const inp = body.querySelector('#qs-input');
+    const resEl = body.querySelector('#qs-results');
+
+    const renderList = () => {
+      const q = inp.value.trim().toLowerCase();
+      const items = [
+        ...state.channels.map(c => ({ kind: 'channel', label: `${c.type === 'voice' ? '🔊' : '#'} ${c.name}`, sub: state.currentServer?.name || '当前服务器', data: c })),
+        ...state.dms.map(d => ({ kind: 'dm', label: `@ ${d.peer_display_name}`, sub: '私信', data: d })),
+        ...state.servers.map(s => ({ kind: 'server', label: `🏠 ${s.name}`, sub: '切换服务器', data: s }))
+      ].filter(x => !q || x.label.toLowerCase().includes(q) || x.sub.toLowerCase().includes(q));
+
+      resEl.innerHTML = items.length
+        ? items.map((it, i) => `
+            <button type="button" class="member-item" data-qs-idx="${i}">
+              <div class="member-info">
+                <div class="member-name">${escapeHtml(it.label)}</div>
+                <div class="member-status-text">${escapeHtml(it.sub)}</div>
+              </div>
+            </button>
+          `).join('')
+        : `<div style="color:var(--text-muted);text-align:center;padding:16px;">无匹配结果</div>`;
+
+      resEl.querySelectorAll('[data-qs-idx]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const it = items[Number(btn.dataset.qsIdx)];
+          closeModal();
+          if (it.kind === 'channel') await selectChannel(it.data);
+          else if (it.kind === 'server') await selectServer(it.data.id);
+          else if (it.kind === 'dm') await selectChannel({ id: it.data.id, name: it.data.peer_display_name, type: 'dm', topic: `@${it.data.peer_username}` });
+        });
+      });
+    };
+
+    inp.addEventListener('input', renderList);
+    renderList();
+    setTimeout(() => inp.focus(), 30);
+  });
+}
+
+$('btn-quick-switcher')?.addEventListener('click', openQuickSwitcherModal);
+window.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    if (!state.me) return;
+    e.preventDefault();
+    openQuickSwitcherModal();
+  }
+});

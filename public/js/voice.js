@@ -1,10 +1,15 @@
+import { sounds } from './sounds.js';
+
 /**
  * Production WebRTC Voice, Video & 1080p Screen Sharing Engine for phoenixChat.
- * - Uses Perfect Negotiation (polite/impolite) to prevent SDP glare
- * - Uses persistent audio + video transceivers with replaceTrack() for instant cam/screen switching
- * - Queues ICE candidates until remoteDescription is set
- * - Fetches STUN + TURN relay servers from /api/rtc-config for cross-NAT connectivity
- * - Explicitly unlocks browser audio/video playback and shows live ICE connection status
+ * Features:
+ * - Synthesized audio feedback on join / leave / peer join / mute / deafen / screen share
+ * - True RMS Voice Activity Detection (VAD) on BOTH local mic AND received remote audio streams
+ *   -> Avatar ring glows ONLY when real voice audio is detected and turns off cleanly when silent!
+ * - Push-to-Talk (hold V) & Voice Activity modes, adjustable sensitivity threshold
+ * - Mic / Camera / Speaker device selection (setSinkId)
+ * - Perfect Negotiation + persistent transceivers + ICE candidate queueing + TURN relay
+ * - Spotlight, Native Fullscreen, and Picture-in-Picture (PiP) for video & 1080p screen share
  */
 export class VoiceManager {
   constructor({ sendWs, getMe, fetchRtcConfig, onStateChange, toast }) {
@@ -21,23 +26,207 @@ export class VoiceManager {
     this.videoOn = false;
     this.screenOn = false;
     this.stageVisible = false;
-    this.spotlightPeerId = null; // null | 'self' | peerUserId
+    this.spotlightPeerId = null;
     this.autoplayBlocked = false;
+
+    // Audio settings persisted in localStorage
+    this.vadThreshold = Number(localStorage.getItem('phoenix_vad_threshold')) || 0.024;
+    this.pttMode = localStorage.getItem('phoenix_ptt_mode') === '1';
+    this.pttPressed = false;
+    this.selectedMicId = localStorage.getItem('phoenix_mic_id') || '';
+    this.selectedCamId = localStorage.getItem('phoenix_cam_id') || '';
+    this.selectedSpeakerId = localStorage.getItem('phoenix_speaker_id') || '';
 
     this.localAudioStream = null;
     this.localVideoStream = null;
     this.localScreenStream = null;
+    this.localSpeaking = false;
+    this.localLevel = 0; // 0..1 for live mic meter
 
-    // Map<peerUserId, { pc, audioTransceiver, videoTransceiver, remoteAudioStream, remoteVideoStream, audioEl, user, pendingIce, makingOffer, ignoreOffer, state, volume }>
+    // Map<peerUserId, PeerEntry>
     this.peers = new Map();
-    this.speakingTimer = null;
+    this.vadTimer = null;
     this.audioCtx = null;
+    this.localAnalyser = null;
+    this.localLastLoudAt = 0;
+
     this.iceConfig = {
       iceServers: [
         { urls: 'stun:stun.cloudflare.com:3478' },
         { urls: 'stun:stun.l.google.com:19302' }
       ]
     };
+
+    this.bindPttKeys();
+  }
+
+  bindPttKeys() {
+    window.addEventListener('keydown', (e) => {
+      if (!this.pttMode || !this.channelId || this.deafened) return;
+      if (e.code !== 'KeyV' || e.repeat) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      this.pttPressed = true;
+      this.applyMicEnabledState();
+      sounds.mute(false);
+    });
+    window.addEventListener('keyup', (e) => {
+      if (!this.pttMode || !this.channelId) return;
+      if (e.code !== 'KeyV') return;
+      this.pttPressed = false;
+      this.applyMicEnabledState();
+    });
+  }
+
+  applyMicEnabledState() {
+    if (!this.localAudioStream) return;
+    const shouldTransmit = !this.muted && !this.deafened && (!this.pttMode || this.pttPressed);
+    this.localAudioStream.getAudioTracks().forEach(t => { t.enabled = shouldTransmit; });
+  }
+
+  setVadThreshold(val) {
+    this.vadThreshold = Math.min(Math.max(Number(val) || 0.024, 0.005), 0.15);
+    localStorage.setItem('phoenix_vad_threshold', String(this.vadThreshold));
+  }
+
+  setPttMode(enabled) {
+    this.pttMode = Boolean(enabled);
+    this.pttPressed = false;
+    localStorage.setItem('phoenix_ptt_mode', this.pttMode ? '1' : '0');
+    this.applyMicEnabledState();
+    this.onStateChange();
+  }
+
+  async setAudioDevices({ micId, camId, speakerId }) {
+    if (micId !== undefined) {
+      this.selectedMicId = micId;
+      localStorage.setItem('phoenix_mic_id', micId);
+      if (this.channelId && this.localAudioStream) {
+        await this.acquireLocalMic();
+        await this.syncLocalTracksToPeers();
+      }
+    }
+    if (camId !== undefined) {
+      this.selectedCamId = camId;
+      localStorage.setItem('phoenix_cam_id', camId);
+      if (this.channelId && this.videoOn) {
+        this.stopTrackStream(this.localVideoStream);
+        await this.acquireLocalCamera();
+        await this.syncLocalTracksToPeers();
+        this.renderStage();
+      }
+    }
+    if (speakerId !== undefined) {
+      this.selectedSpeakerId = speakerId;
+      localStorage.setItem('phoenix_speaker_id', speakerId);
+      for (const entry of this.peers.values()) {
+        if (entry.audioEl && typeof entry.audioEl.setSinkId === 'function' && speakerId) {
+          entry.audioEl.setSinkId(speakerId).catch(() => {});
+        }
+      }
+    }
+  }
+
+  async listDevices() {
+    if (!navigator.mediaDevices?.enumerateDevices) return { mics: [], cams: [], speakers: [] };
+    const all = await navigator.mediaDevices.enumerateDevices();
+    return {
+      mics: all.filter(d => d.kind === 'audioinput'),
+      cams: all.filter(d => d.kind === 'videoinput'),
+      speakers: all.filter(d => d.kind === 'audiooutput')
+    };
+  }
+
+  ensureAudioContext() {
+    if (!this.audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) this.audioCtx = new AC();
+    }
+    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      this.audioCtx.resume().catch(() => {});
+    }
+    return this.audioCtx;
+  }
+
+  computeRms(analyser) {
+    const buf = new Uint8Array(analyser.fftSize);
+    analyser.getByteTimeDomainData(buf);
+    let sumSq = 0;
+    for (let i = 0; i < buf.length; i++) {
+      const norm = (buf[i] - 128) / 128;
+      sumSq += norm * norm;
+    }
+    return Math.sqrt(sumSq / buf.length);
+  }
+
+  startVadLoop() {
+    if (this.vadTimer) clearInterval(this.vadTimer);
+    const HOLD_MS = 260;
+
+    this.vadTimer = setInterval(() => {
+      if (!this.channelId) return;
+      const now = Date.now();
+      const meId = this.getMe()?.id;
+
+      // 1. Local mic RMS detection
+      const canTalk = !this.muted && !this.deafened && (!this.pttMode || this.pttPressed);
+      if (this.localAnalyser && canTalk) {
+        const rms = this.computeRms(this.localAnalyser);
+        this.localLevel = Math.min(rms * 4, 1);
+        if (rms >= this.vadThreshold) {
+          this.localLastLoudAt = now;
+        }
+        const speakingNow = (now - this.localLastLoudAt) < HOLD_MS;
+        if (speakingNow !== this.localSpeaking) {
+          this.localSpeaking = speakingNow;
+          this.updateSpeakingDom('self', meId, speakingNow);
+          this.sendWs({ type: 'voice_state', channelId: this.channelId, speaking: speakingNow });
+        }
+      } else {
+        this.localLevel = 0;
+        if (this.localSpeaking) {
+          this.localSpeaking = false;
+          this.updateSpeakingDom('self', meId, false);
+          this.sendWs({ type: 'voice_state', channelId: this.channelId, speaking: false });
+        }
+      }
+
+      // Live meter bar in Audio Settings modal if open
+      const meterEl = document.getElementById('mic-live-meter-fill');
+      if (meterEl) {
+        meterEl.style.width = `${Math.round(this.localLevel * 100)}%`;
+        meterEl.style.background = this.localSpeaking ? 'var(--green)' : 'var(--accent)';
+      }
+
+      // 2. Remote peers DIRECT received-audio RMS detection!
+      // Guarantees the green ring glows ONLY when actual audio is arriving, and turns off cleanly when silent.
+      for (const [peerId, entry] of this.peers.entries()) {
+        if (entry.analyser && !this.deafened && !entry.user?.muted) {
+          const rms = this.computeRms(entry.analyser);
+          if (rms >= 0.016) {
+            entry.lastLoudAt = now;
+          }
+          const remoteSpeaking = (now - (entry.lastLoudAt || 0)) < HOLD_MS;
+          if (remoteSpeaking !== entry.speaking) {
+            entry.speaking = remoteSpeaking;
+            this.updateSpeakingDom(peerId, peerId, remoteSpeaking);
+          }
+        } else if (entry.speaking) {
+          entry.speaking = false;
+          this.updateSpeakingDom(peerId, peerId, false);
+        }
+      }
+    }, 60);
+  }
+
+  updateSpeakingDom(tileId, userId, isSpeaking) {
+    const tile = document.querySelector(`[data-tile-id="${tileId}"]`);
+    if (tile) tile.classList.toggle('speaking', isSpeaking);
+    if (userId) {
+      document.querySelectorAll(`[data-voice-uid="${userId}"]`).forEach(el => {
+        el.classList.toggle('speaking', isSpeaking);
+      });
+    }
   }
 
   async loadIceConfig() {
@@ -46,9 +235,38 @@ export class VoiceManager {
       if (cfg && Array.isArray(cfg.iceServers) && cfg.iceServers.length) {
         this.iceConfig = { iceServers: cfg.iceServers, iceCandidatePoolSize: 4 };
       }
-    } catch {
-      // keep default STUN fallback
+    } catch {}
+  }
+
+  async acquireLocalMic() {
+    this.stopTrackStream(this.localAudioStream);
+    this.localAudioStream = null;
+    this.localAnalyser = null;
+
+    const audioConstraints = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true
+    };
+    if (this.selectedMicId) audioConstraints.deviceId = { ideal: this.selectedMicId };
+
+    this.localAudioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+    this.applyMicEnabledState();
+
+    const ctx = this.ensureAudioContext();
+    if (ctx) {
+      const src = ctx.createMediaStreamSource(this.localAudioStream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      src.connect(analyser);
+      this.localAnalyser = analyser;
     }
+  }
+
+  async acquireLocalCamera() {
+    const videoConstraints = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
+    if (this.selectedCamId) videoConstraints.deviceId = { ideal: this.selectedCamId };
+    this.localVideoStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints });
   }
 
   async join(channelId, channelName) {
@@ -58,7 +276,7 @@ export class VoiceManager {
       return;
     }
     if (this.channelId) {
-      this.leave();
+      this.leave(true);
     }
 
     await this.loadIceConfig();
@@ -68,18 +286,14 @@ export class VoiceManager {
     this.stageVisible = true;
     this.spotlightPeerId = null;
     this.muted = false;
+    this.localSpeaking = false;
 
-    // Acquire microphone
+    // Play crisp Discord-like voice join chime immediately!
+    sounds.voiceJoin();
+
     try {
-      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-        this.localAudioStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true
-          }
-        });
-        this.startSpeakingDetector(this.localAudioStream);
+      if (navigator.mediaDevices?.getUserMedia) {
+        await this.acquireLocalMic();
       } else {
         throw new Error('no mediaDevices');
       }
@@ -87,6 +301,8 @@ export class VoiceManager {
       this.muted = true;
       this.toast('未检测到麦克风或未授权，已以「仅收听」模式加入语音');
     }
+
+    this.startVadLoop();
 
     this.sendWs({
       type: 'voice_join',
@@ -101,8 +317,9 @@ export class VoiceManager {
     this.renderStage();
   }
 
-  leave() {
+  leave(silent = false) {
     if (!this.channelId) return;
+    if (!silent) sounds.voiceLeave();
     this.sendWs({ type: 'voice_leave' });
 
     for (const peerId of Array.from(this.peers.keys())) {
@@ -114,14 +331,13 @@ export class VoiceManager {
     this.localAudioStream = null;
     this.localVideoStream = null;
     this.localScreenStream = null;
+    this.localAnalyser = null;
+    this.localSpeaking = false;
+    this.localLevel = 0;
 
-    if (this.speakingTimer) {
-      clearInterval(this.speakingTimer);
-      this.speakingTimer = null;
-    }
-    if (this.audioCtx) {
-      this.audioCtx.close().catch(() => {});
-      this.audioCtx = null;
+    if (this.vadTimer) {
+      clearInterval(this.vadTimer);
+      this.vadTimer = null;
     }
 
     this.channelId = null;
@@ -140,43 +356,10 @@ export class VoiceManager {
     stream.getTracks().forEach(t => t.stop());
   }
 
-  startSpeakingDetector(stream) {
-    try {
-      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      if (!AudioContextClass) return;
-      this.audioCtx = new AudioContextClass();
-      const source = this.audioCtx.createMediaStreamSource(stream);
-      const analyser = this.audioCtx.createAnalyser();
-      analyser.fftSize = 256;
-      source.connect(analyser);
-      const data = new Uint8Array(analyser.frequencyBinCount);
-      let lastSpeaking = false;
-
-      this.speakingTimer = setInterval(() => {
-        if (!this.channelId) return;
-        analyser.getByteFrequencyData(data);
-        let sum = 0;
-        for (let i = 0; i < data.length; i++) sum += data[i];
-        const avg = sum / data.length;
-        const speaking = !this.muted && avg > 14;
-        if (speaking !== lastSpeaking) {
-          lastSpeaking = speaking;
-          this.sendWs({ type: 'voice_state', channelId: this.channelId, speaking });
-          const selfTile = document.querySelector('[data-tile-id="self"]');
-          if (selfTile) selfTile.classList.toggle('speaking', speaking);
-        }
-      }, 200);
-    } catch {}
-  }
-
   async toggleMute() {
     if (!this.localAudioStream && this.channelId && this.muted) {
-      // Retry grabbing mic if user previously joined listen-only
       try {
-        this.localAudioStream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-        });
-        this.startSpeakingDetector(this.localAudioStream);
+        await this.acquireLocalMic();
         await this.syncLocalTracksToPeers();
       } catch {
         this.toast('无法获取麦克风权限，请在浏览器地址栏左侧允许麦克风');
@@ -184,9 +367,8 @@ export class VoiceManager {
       }
     }
     this.muted = !this.muted;
-    if (this.localAudioStream) {
-      this.localAudioStream.getAudioTracks().forEach(t => { t.enabled = !this.muted; });
-    }
+    sounds.mute(this.muted);
+    this.applyMicEnabledState();
     if (this.channelId) {
       this.sendWs({ type: 'voice_state', channelId: this.channelId, muted: this.muted, speaking: false });
     }
@@ -196,12 +378,11 @@ export class VoiceManager {
 
   toggleDeafen() {
     this.deafened = !this.deafened;
+    sounds.deafen(this.deafened);
     if (this.deafened && !this.muted) {
       this.muted = true;
-      if (this.localAudioStream) {
-        this.localAudioStream.getAudioTracks().forEach(t => { t.enabled = false; });
-      }
     }
+    this.applyMicEnabledState();
     for (const p of this.peers.values()) {
       if (p.audioEl) p.audioEl.muted = this.deafened;
     }
@@ -222,9 +403,7 @@ export class VoiceManager {
       this.videoOn = false;
     } else {
       try {
-        this.localVideoStream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }
-        });
+        await this.acquireLocalCamera();
         this.videoOn = true;
         this.stageVisible = true;
       } catch {
@@ -247,6 +426,7 @@ export class VoiceManager {
       this.stopTrackStream(this.localScreenStream);
       this.localScreenStream = null;
       this.screenOn = false;
+      sounds.screenShare(false);
     } else {
       try {
         this.localScreenStream = await navigator.mediaDevices.getDisplayMedia({
@@ -255,6 +435,7 @@ export class VoiceManager {
         });
         this.screenOn = true;
         this.stageVisible = true;
+        sounds.screenShare(true);
         const vTrack = this.localScreenStream.getVideoTracks()[0];
         if (vTrack) {
           vTrack.onended = () => {
@@ -287,12 +468,8 @@ export class VoiceManager {
     const videoTrack = this.getActiveVideoTrack();
     for (const entry of this.peers.values()) {
       try {
-        if (entry.audioTransceiver) {
-          await entry.audioTransceiver.sender.replaceTrack(audioTrack);
-        }
-        if (entry.videoTransceiver) {
-          await entry.videoTransceiver.sender.replaceTrack(videoTrack);
-        }
+        if (entry.audioTransceiver) await entry.audioTransceiver.sender.replaceTrack(audioTrack);
+        if (entry.videoTransceiver) await entry.videoTransceiver.sender.replaceTrack(videoTrack);
       } catch (e) {
         console.warn('replaceTrack failed:', e);
       }
@@ -301,6 +478,7 @@ export class VoiceManager {
 
   unlockAllAudio() {
     this.autoplayBlocked = false;
+    this.ensureAudioContext();
     for (const entry of this.peers.values()) {
       if (entry.audioEl) {
         entry.audioEl.muted = this.deafened;
@@ -309,6 +487,18 @@ export class VoiceManager {
     }
     document.querySelectorAll('#voice-video-grid video').forEach(v => v.play().catch(() => {}));
     this.renderStage();
+  }
+
+  attachRemoteAnalyser(entry) {
+    try {
+      const ctx = this.ensureAudioContext();
+      if (!ctx || !entry.remoteAudioStream.getAudioTracks().length) return;
+      const src = ctx.createMediaStreamSource(entry.remoteAudioStream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      src.connect(analyser);
+      entry.analyser = analyser;
+    } catch {}
   }
 
   createPeerConnection(peerUser) {
@@ -322,9 +512,11 @@ export class VoiceManager {
     audioEl.muted = this.deafened;
     audioEl.volume = 1.0;
     audioEl.srcObject = remoteAudioStream;
+    if (this.selectedSpeakerId && typeof audioEl.setSinkId === 'function') {
+      audioEl.setSinkId(this.selectedSpeakerId).catch(() => {});
+    }
     document.getElementById('remote-audio-container').appendChild(audioEl);
 
-    // Always allocate persistent audio + video transceivers so replaceTrack() works without renegotiation!
     const audioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
     const videoTransceiver = pc.addTransceiver('video', { direction: 'sendrecv' });
 
@@ -343,6 +535,9 @@ export class VoiceManager {
       remoteAudioStream,
       remoteVideoStream,
       audioEl,
+      analyser: null,
+      speaking: false,
+      lastLoudAt: 0,
       user: peerUser,
       pendingIce: [],
       makingOffer: false,
@@ -390,6 +585,7 @@ export class VoiceManager {
         remoteAudioStream.addTrack(track);
         audioEl.srcObject = remoteAudioStream;
         audioEl.muted = this.deafened;
+        this.attachRemoteAnalyser(entry);
         audioEl.play().catch(() => {
           this.autoplayBlocked = true;
           this.renderStage();
@@ -410,7 +606,6 @@ export class VoiceManager {
         entry.state = 'connected';
       } else if (s === 'failed') {
         entry.state = 'failed';
-        // Automatic ICE restart on failure
         try { pc.restartIce(); } catch {}
       } else if (s === 'disconnected') {
         entry.state = 'reconnecting';
@@ -434,7 +629,7 @@ export class VoiceManager {
     this.peers.delete(peerId);
   }
 
-  // ==================== WS SIGNALING HANDLERS (PERFECT NEGOTIATION) ====================
+  // ==================== WS SIGNALING HANDLERS ====================
   async handleVoiceJoined(peers) {
     for (const peer of peers) {
       if (!this.peers.has(peer.userId)) {
@@ -445,6 +640,7 @@ export class VoiceManager {
   }
 
   handlePeerJoined(peer) {
+    sounds.peerJoin();
     if (!this.peers.has(peer.userId)) {
       this.createPeerConnection(peer);
     } else {
@@ -454,6 +650,7 @@ export class VoiceManager {
   }
 
   handlePeerLeft(userId) {
+    sounds.peerLeave();
     this.cleanupPeer(userId);
     this.renderStage();
   }
@@ -544,7 +741,8 @@ export class VoiceManager {
     }
 
     stageEl.classList.remove('hidden');
-    titleEl.textContent = `🔊 ${this.channelName} · ${this.peers.size + 1} 人在房间`;
+    const pttHint = this.pttMode ? ' · 按住 V 键说话' : '';
+    titleEl.textContent = `🔊 ${this.channelName} · ${this.peers.size + 1} 人在房间${pttHint}`;
     gridEl.innerHTML = '';
 
     if (this.autoplayBlocked) {
@@ -566,8 +764,8 @@ export class VoiceManager {
       hasVideo: Boolean(myVideoStream),
       muted: this.muted,
       screen: this.screenOn,
-      speaking: false,
-      stateText: this.muted ? '已静音' : '麦克风开启'
+      speaking: this.localSpeaking,
+      stateText: this.muted ? '已静音' : this.pttMode ? '按键说话 (V)' : '麦克风开启'
     }));
 
     for (const [peerId, entry] of this.peers.entries()) {
@@ -587,7 +785,7 @@ export class VoiceManager {
         hasVideo: hasLiveVideo,
         muted: Boolean(entry.user?.muted),
         screen: Boolean(entry.user?.screen),
-        speaking: Boolean(entry.user?.speaking),
+        speaking: Boolean(entry.speaking),
         stateText: stateMap[entry.state] || '◌ 连接中',
         stateKey: entry.state,
         volume: entry.volume,
@@ -609,24 +807,42 @@ export class VoiceManager {
     tile.className = `video-tile${speaking ? ' speaking' : ''}${isSpotlight ? ' spotlight' : ''}`;
     tile.dataset.tileId = id;
 
+    let videoEl = null;
     if (hasVideo && videoStream) {
       const vid = document.createElement('video');
       vid.autoplay = true;
       vid.playsInline = true;
-      vid.muted = true; // remote audio comes from dedicated <audio> element
+      vid.muted = true;
       vid.srcObject = videoStream;
       vid.addEventListener('loadedmetadata', () => vid.play().catch(() => {}));
-      tile.appendChild(vid);
-      // Click video to toggle large spotlight view (like Discord Watch Stream)
       vid.style.cursor = 'pointer';
       vid.title = isSpotlight ? '点击恢复网格视图' : '点击放大查看画面';
       vid.addEventListener('click', () => {
         this.spotlightPeerId = isSpotlight ? null : id;
         this.renderStage();
       });
+      tile.appendChild(vid);
+      videoEl = vid;
+
+      // Fullscreen & PiP buttons on video/screen tile
+      const mediaTools = document.createElement('div');
+      mediaTools.className = 'video-tile-tools';
+      mediaTools.innerHTML = `
+        <button type="button" class="vt-btn" data-vt="fs" title="全屏观看">⛶</button>
+        ${document.pictureInPictureEnabled ? `<button type="button" class="vt-btn" data-vt="pip" title="画中画悬浮窗">⧉</button>` : ''}
+      `;
+      mediaTools.querySelector('[data-vt="fs"]').addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (videoEl.requestFullscreen) videoEl.requestFullscreen().catch(() => {});
+      });
+      mediaTools.querySelector('[data-vt="pip"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (videoEl.requestPictureInPicture) videoEl.requestPictureInPicture().catch(() => {});
+      });
+      tile.appendChild(mediaTools);
     } else {
       const av = document.createElement('div');
-      av.className = 'avatar avatar-lg';
+      av.className = 'avatar avatar-lg voice-avatar';
       av.style.backgroundColor = user?.avatar_color || '#ea580c';
       if (user?.avatar_url) av.style.backgroundImage = `url('${user.avatar_url}')`;
       else av.textContent = (user?.display_name || name || '?')[0].toUpperCase();

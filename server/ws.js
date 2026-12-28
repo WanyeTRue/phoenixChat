@@ -270,6 +270,22 @@ function setupWebSocket(server) {
           });
           break;
         }
+
+        case 'voice_soundboard': {
+          const { channelId, soundId, label } = data;
+          const room = voiceRooms.get(channelId);
+          if (!room || !room.has(ws.userId)) return;
+          for (const peerId of room.keys()) {
+            sendToUser(peerId, {
+              type: 'voice_soundboard',
+              channelId,
+              soundId,
+              label,
+              fromName: ws.user?.display_name || '好友'
+            });
+          }
+          break;
+        }
       }
     });
 
