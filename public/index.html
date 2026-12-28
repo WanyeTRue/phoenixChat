@@ -32,6 +32,8 @@
         </div>
       </div>
 
+      <div id="auth-invite-banner" class="auth-invite-banner hidden"></div>
+
       <div class="auth-tabs" role="tablist">
         <button id="tab-login" class="auth-tab active" type="button">登录</button>
         <button id="tab-register" class="auth-tab" type="button">注册新账号</button>
@@ -57,7 +59,7 @@
       <div class="auth-perks">
         <span>✓ 零 Nitro 付费墙</span>
         <span>✓ 自制表情跨服通用</span>
-        <span>✓ 100MB 传图/传文件</span>
+        <span>✓ 私有服务器仅限受邀进入</span>
       </div>
     </div>
   </div>
@@ -66,14 +68,14 @@
   <div id="app-shell" class="app-shell hidden">
     <!-- 1. Server Rail -->
     <nav class="server-rail" aria-label="服务器列表">
-      <button id="btn-home-dm" class="rail-item rail-home" title="私信与好友">
+      <button id="btn-home-dm" class="rail-item rail-home" title="好友与私信">
         <svg viewBox="0 0 64 64" width="28" height="28" aria-hidden="true">
           <path fill="currentColor" d="M33 6c2 10-7 16-5 24 3-3 7-7 8-12 7 6 12 16 11 26-1 10-8 18-17 18-11 0-19-8-19-19 0-12 9-20 13-29 2-4 5-7 9-8z" />
         </svg>
       </button>
       <div class="rail-divider"></div>
       <div id="server-list" class="server-list"></div>
-      <button id="btn-add-server" class="rail-item rail-add" title="创建或加入服务器">
+      <button id="btn-add-server" class="rail-item rail-add" title="创建私有服务器或输入邀请码加入">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
           <line x1="12" y1="5" x2="12" y2="19"></line>
           <line x1="5" y1="12" x2="19" y2="12"></line>
@@ -84,9 +86,9 @@
     <!-- 2. Channel / DM Sidebar -->
     <aside class="channel-sidebar">
       <header class="sidebar-header">
-        <div id="sidebar-title" class="sidebar-title">Phoenix HQ</div>
+        <div id="sidebar-title" class="sidebar-title">好友与私信</div>
         <div class="sidebar-header-actions">
-          <button id="btn-invite-share" class="icon-btn" title="邀请好友 / 局域网联机地址">
+          <button id="btn-invite-share" class="icon-btn hidden" title="生成邀请链接 / 邀请好友">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
               <circle cx="8.5" cy="7" r="4"></circle>
@@ -94,25 +96,29 @@
               <line x1="23" y1="11" x2="17" y2="11"></line>
             </svg>
           </button>
-          <button id="btn-new-channel" class="icon-btn" title="新建频道">
+          <button id="btn-new-channel" class="icon-btn hidden" title="新建频道">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
               <line x1="12" y1="5" x2="12" y2="19"></line>
               <line x1="5" y1="12" x2="19" y2="12"></line>
             </svg>
           </button>
+          <button id="btn-server-settings" class="icon-btn hidden" title="服务器设置与权限管理">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+          </button>
         </div>
       </header>
 
-      <div id="sidebar-scroll" class="sidebar-scroll">
-        <!-- Populated dynamically: channels or DMs -->
-      </div>
+      <div id="sidebar-scroll" class="sidebar-scroll"></div>
 
       <!-- Active Voice Status Bar -->
       <div id="voice-status-bar" class="voice-status-bar hidden">
         <div class="voice-status-top">
           <div>
             <div class="voice-connected-label">● 语音已连接</div>
-            <div id="voice-channel-label" class="voice-channel-name">开黑语音 1</div>
+            <div id="voice-channel-label" class="voice-channel-name">语音频道</div>
           </div>
           <div class="voice-mini-actions">
             <button id="btn-voice-stage-toggle" class="icon-btn" title="展开/收起视频与屏幕共享画面">
@@ -146,7 +152,7 @@
           </div>
         </button>
         <div class="user-panel-controls">
-          <button id="btn-mute" class="icon-btn" title="麦克风静音">
+          <button id="btn-mute" class="icon-btn" title="麦克风静音/取消静音">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
               <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
@@ -172,16 +178,17 @@
       </div>
     </aside>
 
-    <!-- 3. Main Chat + Voice Stage -->
+    <!-- 3. Main Chat + Friends + Voice Stage -->
     <main class="main-stage">
       <header class="chat-header">
         <div class="chat-header-left">
-          <span id="chat-channel-icon" class="channel-hash">#</span>
-          <h2 id="chat-channel-name" class="chat-channel-name">欢迎大厅</h2>
+          <span id="chat-channel-icon" class="channel-hash">👥</span>
+          <h2 id="chat-channel-name" class="chat-channel-name">好友</h2>
           <span id="chat-channel-topic" class="chat-channel-topic"></span>
         </div>
         <div class="chat-header-right">
-          <div class="search-box">
+          <button id="btn-dm-call" class="btn btn-sm btn-primary hidden" title="发起 1 对 1 语音/视频通话">📞 语音通话</button>
+          <div id="search-box-wrap" class="search-box">
             <input id="input-search-messages" type="search" placeholder="搜索本频道消息..." />
           </div>
           <button id="btn-pins" class="icon-btn" title="置顶消息">
@@ -215,6 +222,9 @@
         <div id="voice-video-grid" class="voice-video-grid"></div>
       </section>
 
+      <!-- Friends Home View (shown when in Home/Friends mode without active DM) -->
+      <section id="friends-view" class="friends-view hidden"></section>
+
       <!-- Search / Pins Drawer -->
       <div id="side-drawer" class="side-drawer hidden">
         <div class="side-drawer-header">
@@ -231,11 +241,9 @@
       </div>
 
       <!-- Composer -->
-      <div class="composer-wrap">
-        <!-- Autocomplete popup for :emoji: -->
+      <div id="composer-wrap" class="composer-wrap">
         <div id="emoji-autocomplete" class="emoji-autocomplete hidden"></div>
 
-        <!-- Emoji Picker Popover -->
         <div id="emoji-picker" class="emoji-picker hidden">
           <div class="emoji-picker-header">
             <div class="emoji-picker-tabs">
@@ -267,7 +275,7 @@
             </svg>
           </button>
 
-          <textarea id="message-input" rows="1" placeholder="在 #欢迎大厅 发消息...（支持任意字数、Markdown、粘贴截图、输入 : 使用全局自制表情）"></textarea>
+          <textarea id="message-input" rows="1" placeholder="发消息...（支持任意字数、Markdown、||剧透||、粘贴截图、输入 : 使用全局自制表情）"></textarea>
 
           <div class="composer-right">
             <span id="char-counter" class="char-counter hidden"></span>
@@ -313,8 +321,8 @@
     <img id="lightbox-img" alt="预览大图" />
   </div>
 
-  <!-- Hidden audio sink for remote WebRTC audio streams -->
-  <div id="remote-audio-container" class="hidden"></div>
+  <!-- Off-screen (NOT display:none!) audio sink so browsers allow WebRTC remote audio -->
+  <div id="remote-audio-container" class="sr-audio-sink"></div>
 
   <!-- Toast notifications -->
   <div id="toast-container" class="toast-container"></div>

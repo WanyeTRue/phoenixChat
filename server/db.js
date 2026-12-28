@@ -59,6 +59,17 @@ db.exec(`
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
+  CREATE TABLE IF NOT EXISTS server_bans (
+    server_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    reason TEXT DEFAULT '',
+    banned_by TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (server_id, user_id),
+    FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
   CREATE TABLE IF NOT EXISTS channels (
     id TEXT PRIMARY KEY,
     server_id TEXT,
@@ -66,6 +77,8 @@ db.exec(`
     type TEXT NOT NULL DEFAULT 'text',
     category TEXT DEFAULT '文字频道',
     topic TEXT DEFAULT '',
+    is_private INTEGER DEFAULT 0,
+    slowmode_sec INTEGER DEFAULT 0,
     position INTEGER DEFAULT 0,
     created_at INTEGER NOT NULL,
     FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
@@ -128,6 +141,17 @@ db.exec(`
   );
 `);
 
+// Safe migrations for existing Railway SQLite databases
+function safeAddColumn(table, columnDef) {
+  try {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${columnDef}`);
+  } catch {
+    // column already exists
+  }
+}
+safeAddColumn('channels', 'is_private INTEGER DEFAULT 0');
+safeAddColumn('channels', 'slowmode_sec INTEGER DEFAULT 0');
+
 function newId() {
   return crypto.randomUUID();
 }
@@ -151,7 +175,6 @@ function generateInviteCode() {
   return crypto.randomBytes(4).toString('hex').toUpperCase();
 }
 
-// Seed starter SVG custom emojis so universal custom emojis work immediately
 function seedStarterEmojis() {
   const count = db.prepare('SELECT COUNT(*) as c FROM custom_emojis').get().c;
   if (count > 0) return;
@@ -198,64 +221,6 @@ function seedStarterEmojis() {
   }
 }
 
-function ensureDefaultServerForUser(userId) {
-  const existing = db.prepare('SELECT id FROM servers WHERE invite_code = ?').get('PHOENIX');
-  let serverId;
-  if (!existing) {
-    serverId = newId();
-    const now = Date.now();
-    db.prepare(`
-      INSERT INTO servers (id, name, icon_color, owner_id, invite_code, description, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(serverId, 'Phoenix HQ', '#ea580c', userId, 'PHOENIX', '欢迎来到 phoenixChat！无 Nitro 限制、全局自制表情、不限字数、自带语音与屏幕共享。', now);
-
-    db.prepare(`
-      INSERT OR IGNORE INTO server_members (server_id, user_id, role, role_color, joined_at)
-      VALUES (?, ?, 'owner', '#fb923c', ?)
-    `).run(serverId, userId, now);
-
-    const defaultChannels = [
-      { name: '欢迎大厅', type: 'text', category: '文字频道', topic: '自由发言，支持任意长度文本、完整 Markdown、代码块与全局自制表情包 :phoenix_fire:', pos: 0 },
-      { name: '表情包广场', type: 'text', category: '文字频道', topic: '点击输入框右侧的表情图标 ->「自制表情」，上传后全服通用 :no_nitro:', pos: 1 },
-      { name: '闲聊摸鱼', type: 'text', category: '文字频道', topic: '随便聊聊、传大图、传文件都不卡', pos: 2 },
-      { name: '开黑语音 1', type: 'voice', category: '语音频道', topic: '低延迟 WebRTC 语音 + 视频 + 高清屏幕共享', pos: 3 },
-      { name: '放映厅 / 屏幕共享', type: 'voice', category: '语音频道', topic: '1080p 60fps 屏幕共享，不用买 Nitro', pos: 4 }
-    ];
-
-    const insertCh = db.prepare(`
-      INSERT INTO channels (id, server_id, name, type, category, topic, position, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    let firstChannelId = null;
-    for (const ch of defaultChannels) {
-      const chId = newId();
-      if (!firstChannelId) firstChannelId = chId;
-      insertCh.run(chId, serverId, ch.name, ch.type, ch.category, ch.topic, ch.pos, now);
-    }
-
-    if (firstChannelId) {
-      db.prepare(`
-        INSERT INTO messages (id, channel_id, author_id, content, created_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(
-        newId(),
-        firstChannelId,
-        userId,
-        `欢迎来到 **phoenixChat** :phoenix_fire: :no_nitro:\n\n这里已经为你准备好：\n- **全局通用自制表情包**：点击右下角表情按钮上传 PNG / JPG / GIF / WebP，在任意服务器和私信中都能直接输入 \`:表情名:\` 发送\n- **无字数限制**：长文章、代码日志、Markdown 表格想发多长发多长\n- **原生语音 / 视频 / 高清屏幕共享**：点击左侧「🔊 开黑语音 1」即可一键加入，支持开麦、摄像头和 1080p 屏幕共享\n- **邀请好友**：点击左上角服务器名，复制邀请码 \`PHOENIX\` 或直接把局域网地址发给朋友即可加入！`,
-        now
-      );
-    }
-  } else {
-    serverId = existing.id;
-    db.prepare(`
-      INSERT OR IGNORE INTO server_members (server_id, user_id, role, joined_at)
-      VALUES (?, ?, 'member', ?)
-    `).run(serverId, userId, Date.now());
-  }
-  return serverId;
-}
-
 seedStarterEmojis();
 
 module.exports = {
@@ -264,6 +229,5 @@ module.exports = {
   newId,
   hashPassword,
   verifyPassword,
-  generateInviteCode,
-  ensureDefaultServerForUser
+  generateInviteCode
 };

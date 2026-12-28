@@ -3,7 +3,7 @@ const { db } = require('./db');
 
 // Map<userId, Set<WebSocket>>
 const userSockets = new Map();
-// Map<channelId, Map<userId, { userId, username, display_name, avatar_url, avatar_color, muted, deafened, video, screen, speaking }>>
+// Map<channelId, Map<userId, VoiceMemberState>>
 const voiceRooms = new Map();
 
 function getOnlineUserIds() {
@@ -44,12 +44,16 @@ function broadcastAll(payload, excludeUserId = null) {
 }
 
 function broadcastToChannel(channelId, payload, excludeUserId = null) {
-  const ch = db.prepare('SELECT id, server_id, type FROM channels WHERE id = ?').get(channelId);
+  const ch = db.prepare('SELECT id, server_id, type, is_private FROM channels WHERE id = ?').get(channelId);
   if (!ch) return;
 
   let memberIds = [];
   if (ch.server_id) {
-    memberIds = db.prepare('SELECT user_id FROM server_members WHERE server_id = ?').all(ch.server_id).map(r => r.user_id);
+    if (ch.is_private) {
+      memberIds = db.prepare("SELECT user_id FROM server_members WHERE server_id = ? AND role IN ('owner','admin','mod')").all(ch.server_id).map(r => r.user_id);
+    } else {
+      memberIds = db.prepare('SELECT user_id FROM server_members WHERE server_id = ?').all(ch.server_id).map(r => r.user_id);
+    }
   } else {
     memberIds = db.prepare('SELECT user_id FROM dm_members WHERE channel_id = ?').all(channelId).map(r => r.user_id);
   }
@@ -87,7 +91,6 @@ function leaveAllVoiceRooms(userId) {
     if (membersMap.has(userId)) {
       membersMap.delete(userId);
       changed = true;
-      // Notify peers in the voice room
       for (const peerId of membersMap.keys()) {
         sendToUser(peerId, { type: 'voice_peer_left', channelId, userId });
       }
@@ -169,6 +172,19 @@ function setupWebSocket(server) {
         case 'voice_join': {
           const { channelId } = data;
           if (!channelId) return;
+
+          // Verify user can access this channel (server member or DM member)
+          const ch = db.prepare('SELECT * FROM channels WHERE id = ?').get(channelId);
+          if (!ch) return;
+          if (ch.server_id) {
+            const m = db.prepare('SELECT role FROM server_members WHERE server_id = ? AND user_id = ?').get(ch.server_id, ws.userId);
+            if (!m) return;
+            if (ch.is_private && !['owner', 'admin', 'mod'].includes(m.role)) return;
+          } else {
+            const m = db.prepare('SELECT 1 FROM dm_members WHERE channel_id = ? AND user_id = ?').get(channelId, ws.userId);
+            if (!m) return;
+          }
+
           leaveAllVoiceRooms(ws.userId);
 
           if (!voiceRooms.has(channelId)) {
@@ -192,20 +208,30 @@ function setupWebSocket(server) {
           };
           room.set(ws.userId, memberState);
 
-          // Tell the joiner who is already in the room so they initiate offers
           ws.send(JSON.stringify({
             type: 'voice_joined',
             channelId,
             peers: existingPeers
           }));
 
-          // Tell existing peers that a new peer joined
           for (const peer of existingPeers) {
             sendToUser(peer.userId, {
               type: 'voice_peer_joined',
               channelId,
               peer: memberState
             });
+          }
+
+          // If this is a DM call and the other participant isn't in the room yet, ring them!
+          if (!ch.server_id && existingPeers.length === 0) {
+            const dmPeers = db.prepare('SELECT user_id FROM dm_members WHERE channel_id = ? AND user_id != ?').all(channelId, ws.userId);
+            for (const p of dmPeers) {
+              sendToUser(p.user_id, {
+                type: 'dm_incoming_call',
+                channelId,
+                caller: freshUser
+              });
+            }
           }
 
           broadcastAll({ type: 'voice_rooms_update', voiceRooms: getVoiceStateSnapshot() });

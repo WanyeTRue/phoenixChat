@@ -8,14 +8,19 @@ export function escapeHtml(str) {
 }
 
 /**
- * Render message content with Markdown + Universal Custom Emojis (:name:).
- * Handles arbitrary length text smoothly and safely without XSS.
+ * Render message content with Discord-grade Markdown:
+ * - Fenced code blocks (with copy button)
+ * - Inline code
+ * - Bold, Italic, Strikethrough, Underline
+ * - Spoiler tags ||secret|| (click to reveal!)
+ * - @mentions & @everyone highlight
+ * - Blockquotes & lists
+ * - Universal custom emojis (:name:) with automatic jumbo mode
  */
 export function renderMarkdown(rawText, emojiMap) {
   const text = String(rawText || '');
   if (!text) return '';
 
-  // Check if message is purely custom emojis (up to 8) -> jumbo stickers!
   const trimmed = text.trim();
   const emojiOnlyTokens = trimmed.split(/\s+/).filter(Boolean);
   const isJumbo =
@@ -33,7 +38,6 @@ export function renderMarkdown(rawText, emojiMap) {
       .join('');
   }
 
-  // Extract fenced code blocks first so their contents are never parsed as markdown/emojis
   const codeBlocks = [];
   let processed = text.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, (_m, lang, code) => {
     const idx = codeBlocks.length;
@@ -41,7 +45,6 @@ export function renderMarkdown(rawText, emojiMap) {
     return `\u0000CODEBLOCK_${idx}\u0000`;
   });
 
-  // Extract inline code
   const inlineCodes = [];
   processed = processed.replace(/`([^`\n]+)`/g, (_m, code) => {
     const idx = inlineCodes.length;
@@ -49,18 +52,24 @@ export function renderMarkdown(rawText, emojiMap) {
     return `\u0000INLINECODE_${idx}\u0000`;
   });
 
-  // Escape HTML
   processed = escapeHtml(processed);
 
-  // URLs -> clickable links
+  // URLs
   processed = processed.replace(/(https?:\/\/[^\s<]+)/g, url => {
     return `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`;
   });
 
-  // Bold, Italic, Strikethrough
+  // Discord Spoiler ||text||
+  processed = processed.replace(/\|\|(.+?)\|\|/g, '<span class="spoiler" title="点击显示剧透内容">$1</span>');
+
+  // Bold, Underline, Strikethrough, Italic
   processed = processed.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  processed = processed.replace(/__(.+?)__/g, '<u>$1</u>');
   processed = processed.replace(/~~(.+?)~~/g, '<del>$1</del>');
   processed = processed.replace(/(^|[^\*])\*([^\*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+
+  // @mentions & @everyone / @here
+  processed = processed.replace(/(^|\s)(@(?:everyone|here|[a-z0-9_.\u4e00-\u9fa5-]{2,24}))/gi, '$1<span class="mention">$2</span>');
 
   // Universal custom emojis :name:
   processed = processed.replace(/:([a-z0-9_\u4e00-\u9fa5-]+):/gi, (full, name) => {
@@ -69,7 +78,6 @@ export function renderMarkdown(rawText, emojiMap) {
     return `<img class="custom-emoji" src="${escapeHtml(em.image_url)}" alt=":${escapeHtml(em.name)}:" title=":${escapeHtml(em.name)}:" loading="lazy" />`;
   });
 
-  // Line-level blockquotes & bullet lists
   const lines = processed.split('\n');
   const htmlLines = [];
   let inList = false;
@@ -90,13 +98,10 @@ export function renderMarkdown(rawText, emojiMap) {
 
   let out = htmlLines.join('');
 
-  // Restore inline code
   out = out.replace(/\u0000INLINECODE_(\d+)\u0000/g, (_m, i) => `<code>${escapeHtml(inlineCodes[Number(i)])}</code>`);
-
-  // Restore code blocks
   out = out.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_m, i) => {
     const blk = codeBlocks[Number(i)];
-    return `<pre><code>${escapeHtml(blk.code)}</code></pre>`;
+    return `<pre><button class="code-copy-btn" type="button" data-copy-code="1">复制</button><code>${escapeHtml(blk.code)}</code></pre>`;
   });
 
   return out;

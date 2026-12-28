@@ -13,7 +13,11 @@ const state = {
   ws: null,
   reconnectTimer: null,
 
-  mode: 'server', // 'server' | 'dm'
+  mode: 'dm', // 'server' | 'dm'
+  homeTab: 'friends', // 'friends' | 'dm_chat'
+  friendsTab: 'online', // 'online' | 'all' | 'pending' | 'add'
+  friends: { accepted: [], incoming: [], outgoing: [] },
+
   servers: [],
   currentServerId: null,
   currentServer: null,
@@ -25,20 +29,22 @@ const state = {
   currentChannel: null,
   messages: [],
   hasMoreMessages: false,
+  unreadChannels: new Set(),
 
   onlineUsers: new Set(),
-  voiceRooms: {}, // channelId -> member[]
+  voiceRooms: {},
   customEmojis: [],
   emojiMap: new Map(),
 
   replyTo: null,
   pendingAttachments: [],
-  typingUsers: new Map(), // userId -> { name, timer }
+  typingUsers: new Map(),
   lastTypingSent: 0,
 
   emojiPickerTab: 'custom',
-  emojiPickerTargetMessageId: null, // null = insert into composer; string = react to message
-  authMode: 'login'
+  emojiPickerTargetMessageId: null,
+  authMode: 'login',
+  pendingInviteCode: new URLSearchParams(location.search).get('invite')?.trim().toUpperCase() || ''
 };
 
 // ==================== HELPERS ====================
@@ -49,7 +55,7 @@ function toast(msg) {
   el.className = 'toast';
   el.textContent = msg;
   $('toast-container').appendChild(el);
-  setTimeout(() => el.remove(), 3400);
+  setTimeout(() => el.remove(), 3600);
 }
 
 async function api(path, options = {}) {
@@ -90,6 +96,7 @@ function renderAvatarHtml(user, sizeClass = 'avatar-md', showStatus = false) {
 const voice = new VoiceManager({
   sendWs,
   getMe: () => state.me,
+  fetchRtcConfig: () => api('/rtc-config'),
   onStateChange: () => updateVoiceControlsUI(),
   toast
 });
@@ -111,7 +118,20 @@ function updateVoiceControlsUI() {
   renderSidebar();
 }
 
-// ==================== AUTH ====================
+// ==================== AUTH & INVITE PREVIEW ====================
+async function checkAuthInviteBanner() {
+  if (!state.pendingInviteCode) return;
+  try {
+    const data = await api(`/invites/${encodeURIComponent(state.pendingInviteCode)}`);
+    const inv = data.invite;
+    const banner = $('auth-invite-banner');
+    banner.textContent = `📩 你收到邀请加入私有服务器「${inv.name}」（${inv.memberCount} 位成员），登录或注册后即可加入！`;
+    banner.classList.remove('hidden');
+  } catch {
+    // invalid invite code
+  }
+}
+
 function setAuthMode(mode) {
   state.authMode = mode;
   $('tab-login').classList.toggle('active', mode === 'login');
@@ -159,7 +179,17 @@ async function bootApp() {
     renderUserPanel();
     connectWebSocket();
 
-    await Promise.all([loadEmojis(), loadServers(), loadDms()]);
+    await Promise.all([loadEmojis(), loadServers(), loadDms(), loadFriends()]);
+
+    if (state.pendingInviteCode) {
+      const code = state.pendingInviteCode;
+      state.pendingInviteCode = '';
+      history.replaceState({}, '', location.pathname);
+      await openDmHome();
+      await promptAcceptInvite(code);
+      return;
+    }
+
     if (state.servers.length > 0) {
       await selectServer(state.servers[0].id);
     } else {
@@ -170,6 +200,41 @@ async function bootApp() {
     localStorage.removeItem('phoenix_token');
     $('auth-screen').classList.remove('hidden');
     $('app-shell').classList.add('hidden');
+    checkAuthInviteBanner();
+  }
+}
+
+async function promptAcceptInvite(code) {
+  try {
+    const data = await api(`/invites/${encodeURIComponent(code)}`);
+    const inv = data.invite;
+    openModal('收到服务器邀请', `
+      <div style="text-align:center;padding:8px 0;">
+        <div class="avatar avatar-lg" style="background-color:${escapeHtml(inv.icon_color || '#ea580c')};margin:0 auto 12px;">${escapeHtml(inv.name.slice(0, 2))}</div>
+        <div style="font-size:18px;font-weight:700;">${escapeHtml(inv.name)}</div>
+        <div style="font-size:13px;color:var(--text-secondary);margin-top:4px;">${escapeHtml(inv.description || '私有服务器 · 仅限受邀成员加入')}</div>
+        <div style="font-size:12px;color:var(--text-muted);margin-top:6px;">当前成员：${inv.memberCount} 人</div>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <button id="m-decline-inv" class="btn btn-ghost" style="flex:1" type="button">暂不加入</button>
+        <button id="m-accept-inv" class="btn btn-primary" style="flex:2" type="button">接受邀请并进入</button>
+      </div>
+    `, (body) => {
+      body.querySelector('#m-decline-inv').addEventListener('click', closeModal);
+      body.querySelector('#m-accept-inv').addEventListener('click', async () => {
+        try {
+          const joined = await api('/servers/join', { method: 'POST', body: { invite_code: code } });
+          if (!state.servers.find(s => s.id === joined.server.id)) {
+            state.servers.push(joined.server);
+          }
+          closeModal();
+          await selectServer(joined.server.id);
+          toast(`已加入服务器「${joined.server.name}」`);
+        } catch (err) { toast(err.message); }
+      });
+    });
+  } catch (err) {
+    toast(err.message);
   }
 }
 
@@ -203,15 +268,20 @@ function handleWsEvent(data) {
     case 'auth_ok':
       state.onlineUsers = new Set(data.onlineUsers || []);
       state.voiceRooms = data.voiceRooms || {};
+      voice.updatePeerStatesFromRooms(state.voiceRooms);
       renderMembers();
       renderSidebar();
+      if (state.mode === 'dm' && state.homeTab === 'friends') renderFriendsView();
       break;
 
     case 'presence_update':
       if (data.online) state.onlineUsers.add(data.userId);
       else state.onlineUsers.delete(data.userId);
       renderMembers();
-      if (state.mode === 'dm') renderSidebar();
+      if (state.mode === 'dm') {
+        renderSidebar();
+        if (state.homeTab === 'friends') renderFriendsView();
+      }
       break;
 
     case 'user_updated': {
@@ -227,12 +297,31 @@ function handleWsEvent(data) {
       break;
     }
 
+    case 'friends_updated':
+      loadFriends().then(() => {
+        if (data.from) toast(`${data.from} 发来了好友申请`);
+        if (state.mode === 'dm' && state.homeTab === 'friends') renderFriendsView();
+        renderSidebar();
+      });
+      break;
+
+    case 'dms_updated':
+      loadDms().then(() => { if (state.mode === 'dm') renderSidebar(); });
+      break;
+
+    case 'dm_incoming_call':
+      openIncomingCallModal(data.channelId, data.caller);
+      break;
+
     case 'message_create':
       if (data.message.channel_id === state.currentChannelId) {
         if (!state.messages.find(m => m.id === data.message.id)) {
           state.messages.push(data.message);
           renderMessages(true);
         }
+      } else {
+        state.unreadChannels.add(data.message.channel_id);
+        renderSidebar();
       }
       break;
 
@@ -290,10 +379,45 @@ function handleWsEvent(data) {
       }
       break;
 
+    case 'channel_updated':
+      if (data.serverId === state.currentServerId) {
+        const i = state.channels.findIndex(c => c.id === data.channel.id);
+        if (i >= 0) state.channels[i] = data.channel;
+        if (state.currentChannelId === data.channel.id) {
+          $('chat-channel-name').textContent = data.channel.name;
+          $('chat-channel-topic').textContent = data.channel.topic || '';
+        }
+        renderSidebar();
+      }
+      break;
+
     case 'channel_deleted':
       if (data.serverId === state.currentServerId) {
         state.channels = state.channels.filter(c => c.id !== data.channelId);
         renderSidebar();
+        if (state.currentChannelId === data.channelId && state.channels.length) {
+          selectChannel(state.channels[0]);
+        }
+      }
+      break;
+
+    case 'server_updated': {
+      const idx = state.servers.findIndex(s => s.id === data.server.id);
+      if (idx >= 0) state.servers[idx] = { ...state.servers[idx], ...data.server };
+      if (state.currentServerId === data.server.id) {
+        state.currentServer = { ...state.currentServer, ...data.server };
+        $('sidebar-title').textContent = state.currentServer.name;
+      }
+      renderServerRail();
+      break;
+    }
+
+    case 'server_removed':
+      state.servers = state.servers.filter(s => s.id !== data.serverId);
+      renderServerRail();
+      if (data.reason) toast(data.reason);
+      if (state.currentServerId === data.serverId) {
+        openDmHome();
       }
       break;
 
@@ -305,6 +429,7 @@ function handleWsEvent(data) {
 
     case 'voice_rooms_update':
       state.voiceRooms = data.voiceRooms || {};
+      voice.updatePeerStatesFromRooms(state.voiceRooms);
       renderSidebar();
       break;
 
@@ -362,6 +487,21 @@ async function loadDms() {
   state.dms = data.dms || [];
 }
 
+async function loadFriends() {
+  const data = await api('/friends');
+  state.friends = data || { accepted: [], incoming: [], outgoing: [] };
+}
+
+function setMainViewMode(view) {
+  const isFriends = view === 'friends';
+  $('friends-view').classList.toggle('hidden', !isFriends);
+  $('messages-container').classList.toggle('hidden', isFriends);
+  $('composer-wrap').classList.toggle('hidden', isFriends);
+  $('search-box-wrap').classList.toggle('hidden', isFriends);
+  $('btn-pins').classList.toggle('hidden', isFriends);
+  $('btn-dm-call').classList.toggle('hidden', view !== 'dm');
+}
+
 async function selectServer(serverId, keepChannel = false) {
   state.mode = 'server';
   state.currentServerId = serverId;
@@ -374,8 +514,10 @@ async function selectServer(serverId, keepChannel = false) {
 
   $('sidebar-title').textContent = state.currentServer.name;
   $('btn-invite-share').classList.remove('hidden');
-  $('btn-new-channel').classList.remove('hidden');
+  $('btn-server-settings').classList.remove('hidden');
+  $('btn-new-channel').classList.toggle('hidden', !['owner', 'admin', 'mod'].includes(data.myRole));
 
+  setMainViewMode('server');
   renderSidebar();
   renderMembers();
 
@@ -387,48 +529,54 @@ async function selectServer(serverId, keepChannel = false) {
 
 async function openDmHome() {
   state.mode = 'dm';
+  state.homeTab = 'friends';
   state.currentServerId = null;
   state.currentServer = null;
+  state.currentChannelId = null;
+  state.currentChannel = null;
   renderServerRail();
-  await loadDms();
+  await Promise.all([loadDms(), loadFriends()]);
 
-  $('sidebar-title').textContent = '私信与好友';
+  $('sidebar-title').textContent = '好友与私信';
   $('btn-invite-share').classList.add('hidden');
   $('btn-new-channel').classList.add('hidden');
+  $('btn-server-settings').classList.add('hidden');
+
+  $('chat-channel-icon').textContent = '👥';
+  $('chat-channel-name').textContent = '好友';
+  $('chat-channel-topic').textContent = '管理好友、发起 1 对 1 私信或语音/视频通话';
+  setMainViewMode('friends');
   renderSidebar();
   renderMembers();
-
-  if (state.dms.length > 0) {
-    const dm = state.dms[0];
-    await selectChannel({ id: dm.id, name: dm.peer_display_name, type: 'dm', topic: `@${dm.peer_username}` });
-  } else {
-    state.currentChannelId = null;
-    state.messages = [];
-    $('chat-channel-icon').textContent = '@';
-    $('chat-channel-name').textContent = '私信';
-    $('chat-channel-topic').textContent = '点击左侧「发起私信」或右侧成员列表开始聊天';
-    renderMessages(false);
-  }
+  renderFriendsView();
 }
 
 async function selectChannel(channel) {
+  state.unreadChannels.delete(channel.id);
+
+  // If clicking a voice channel, join voice AND open its built-in text chat!
   if (channel.type === 'voice') {
     await voice.join(channel.id, channel.name);
-    return;
   }
 
   state.currentChannelId = channel.id;
   state.currentChannel = channel;
+  if (channel.type === 'dm') state.homeTab = 'dm_chat';
   state.replyTo = null;
   state.typingUsers.clear();
   renderReplyBar();
   renderTypingIndicator();
   $('side-drawer').classList.add('hidden');
 
-  $('chat-channel-icon').textContent = channel.type === 'dm' ? '@' : '#';
+  setMainViewMode(channel.type === 'dm' ? 'dm' : 'server');
+
+  const iconMap = { dm: '@', voice: '🔊', announcement: '📢', text: '#' };
+  $('chat-channel-icon').textContent = iconMap[channel.type] || '#';
   $('chat-channel-name').textContent = channel.name;
-  $('chat-channel-topic').textContent = channel.topic || '';
-  $('message-input').placeholder = `在 ${channel.type === 'dm' ? '@' : '#'}${channel.name} 发消息...（无字数限制 · 支持 Markdown · 输入 : 调用全局表情包）`;
+  const slowTag = channel.slowmode_sec ? ` · 慢速 ${channel.slowmode_sec}s` : '';
+  const privTag = channel.is_private ? ' · 🔒 私密频道' : '';
+  $('chat-channel-topic').textContent = `${channel.topic || ''}${privTag}${slowTag}`;
+  $('message-input').placeholder = `在 ${iconMap[channel.type] || '#'}${channel.name} 发消息...（无字数限制 · Markdown · ||剧透|| · 输入 : 调用全局表情）`;
 
   renderSidebar();
 
@@ -446,10 +594,8 @@ function renderUserPanel() {
   av.style.backgroundColor = state.me.avatar_color || '#ea580c';
   if (state.me.avatar_url) {
     av.style.backgroundImage = `url('${state.me.avatar_url}')`;
-    av.textContent = '';
   } else {
     av.style.backgroundImage = '';
-    av.textContent = (state.me.display_name || '?')[0].toUpperCase();
   }
   av.innerHTML = `${state.me.avatar_url ? '' : escapeHtml((state.me.display_name || '?')[0].toUpperCase())}<span class="status-dot ${state.me.status || 'online'}"></span>`;
   $('me-display-name').textContent = state.me.display_name;
@@ -477,17 +623,26 @@ function renderSidebar() {
   scroll.innerHTML = '';
 
   if (state.mode === 'dm') {
-    const startBtn = document.createElement('button');
-    startBtn.className = 'btn btn-primary btn-full';
-    startBtn.style.marginBottom = '10px';
-    startBtn.textContent = '+ 发起私信 / 找好友';
-    startBtn.addEventListener('click', openStartDmModal);
-    scroll.appendChild(startBtn);
+    const pendingCount = state.friends.incoming?.length || 0;
+    const friendsBtn = document.createElement('button');
+    friendsBtn.className = `channel-item${state.homeTab === 'friends' ? ' active' : ''}`;
+    friendsBtn.innerHTML = `
+      <span class="channel-item-icon">👥</span>
+      <span class="channel-item-name">好友</span>
+      ${pendingCount ? `<span class="role-tag">${pendingCount}</span>` : ''}
+    `;
+    friendsBtn.addEventListener('click', openDmHome);
+    scroll.appendChild(friendsBtn);
+
+    const dmCat = document.createElement('div');
+    dmCat.className = 'channel-category';
+    dmCat.textContent = '私信消息';
+    scroll.appendChild(dmCat);
 
     if (state.dms.length === 0) {
       const empty = document.createElement('div');
-      empty.style.cssText = 'padding:16px 8px;color:var(--text-muted);font-size:13px;text-align:center;';
-      empty.textContent = '还没有私信对话';
+      empty.style.cssText = 'padding:12px 8px;color:var(--text-muted);font-size:12.5px;';
+      empty.textContent = '在「好友」中加好友或点左侧 + 创建私有服务器';
       scroll.appendChild(empty);
       return;
     }
@@ -495,9 +650,11 @@ function renderSidebar() {
     for (const dm of state.dms) {
       const btn = document.createElement('button');
       btn.className = `channel-item${state.currentChannelId === dm.id ? ' active' : ''}`;
+      const unread = state.unreadChannels.has(dm.id) ? '<span class="unread-dot"></span>' : '';
       btn.innerHTML = `
         ${renderAvatarHtml({ id: dm.peer_id, display_name: dm.peer_display_name, avatar_url: dm.peer_avatar_url, avatar_color: dm.peer_avatar_color, status: dm.peer_status }, 'avatar-xs', true)}
         <span class="channel-item-name">${escapeHtml(dm.peer_display_name)}</span>
+        ${unread}
       `;
       btn.addEventListener('click', () => selectChannel({ id: dm.id, name: dm.peer_display_name, type: 'dm', topic: `@${dm.peer_username}` }));
       scroll.appendChild(btn);
@@ -505,7 +662,7 @@ function renderSidebar() {
     return;
   }
 
-  // Group channels by category
+  const canManageCh = ['owner', 'admin'].includes(state.currentServer?.my_role);
   const groups = new Map();
   for (const ch of state.channels) {
     const cat = ch.category || (ch.type === 'voice' ? '语音频道' : '文字频道');
@@ -522,16 +679,27 @@ function renderSidebar() {
     for (const ch of chs) {
       const isVoice = ch.type === 'voice';
       const isConnectedVoice = isVoice && voice.channelId === ch.id;
+      const icon = isVoice ? '🔊' : ch.type === 'announcement' ? '📢' : ch.is_private ? '🔒' : '#';
+      const unread = state.unreadChannels.has(ch.id) ? '<span class="unread-dot"></span>' : '';
+
       const btn = document.createElement('button');
       btn.className = `channel-item${state.currentChannelId === ch.id ? ' active' : ''}${isConnectedVoice ? ' voice-connected' : ''}`;
       btn.innerHTML = `
-        <span class="channel-item-icon">${isVoice ? '🔊' : '#'}</span>
+        <span class="channel-item-icon">${icon}</span>
         <span class="channel-item-name">${escapeHtml(ch.name)}</span>
+        ${unread}
+        ${canManageCh ? `<span class="channel-gear" data-edit-ch="${ch.id}" title="频道设置">⚙️</span>` : ''}
       `;
-      btn.addEventListener('click', () => selectChannel(ch));
+      btn.addEventListener('click', (e) => {
+        if (e.target.closest('[data-edit-ch]')) {
+          e.stopPropagation();
+          openChannelSettingsModal(ch);
+          return;
+        }
+        selectChannel(ch);
+      });
       scroll.appendChild(btn);
 
-      // Render active voice participants under voice channels
       if (isVoice) {
         const roomMembers = state.voiceRooms[ch.id] || [];
         if (roomMembers.length > 0) {
@@ -553,6 +721,154 @@ function renderSidebar() {
       }
     }
   }
+}
+
+function renderFriendsView() {
+  const el = $('friends-view');
+  const { accepted = [], incoming = [], outgoing = [] } = state.friends;
+  const onlineFriends = accepted.filter(u => state.onlineUsers.has(u.id));
+  const pendingCount = incoming.length + outgoing.length;
+
+  let bodyHtml = '';
+  if (state.friendsTab === 'add') {
+    bodyHtml = `
+      <div style="max-width:520px;display:flex;flex-direction:column;gap:12px;">
+        <h3 style="font-size:16px;">通过用户名添加好友</h3>
+        <p style="font-size:13px;color:var(--text-secondary);">输入好友的用户名（例如 <code>alex_01</code>），对方同意后即可一键私信或发起 1 对 1 语音/视频通话。</p>
+        <div class="copy-row">
+          <input id="f-add-username" type="text" placeholder="输入好友用户名..." />
+          <button id="f-btn-send-req" class="btn btn-primary" type="button">发送好友申请</button>
+        </div>
+        <div style="margin-top:14px;padding:14px;background:var(--bg-elevated);border-radius:var(--radius-md);border:1px solid var(--border-subtle);">
+          <div style="font-weight:600;margin-bottom:6px;">想要建一个只有自己和朋友能进的服务器？</div>
+          <p style="font-size:12.5px;color:var(--text-secondary);margin-bottom:10px;">点击最左侧绿色的 <strong>+</strong> 按钮即可创建私有服务器，别人必须有你的邀请链接或邀请码才能进入。</p>
+          <button id="f-btn-quick-server" class="btn btn-sm" type="button">+ 创建或加入私有服务器</button>
+        </div>
+      </div>
+    `;
+  } else if (state.friendsTab === 'pending') {
+    if (!pendingCount) {
+      bodyHtml = `<div style="color:var(--text-muted);padding:24px;">暂无待处理的好友申请</div>`;
+    } else {
+      bodyHtml = [
+        ...incoming.map(u => `
+          <div class="friend-row">
+            <div class="friend-row-left">
+              ${renderAvatarHtml(u, 'avatar-sm', false)}
+              <div>
+                <div style="font-weight:600;">${escapeHtml(u.display_name)}</div>
+                <div style="font-size:12px;color:var(--text-muted);">@${escapeHtml(u.username)} · 收到好友申请</div>
+              </div>
+            </div>
+            <div class="friend-row-actions">
+              <button class="btn btn-xs btn-primary" data-f-accept="${u.rel_id}">同意</button>
+              <button class="btn btn-xs btn-danger" data-f-del="${u.rel_id}">拒绝</button>
+            </div>
+          </div>
+        `),
+        ...outgoing.map(u => `
+          <div class="friend-row">
+            <div class="friend-row-left">
+              ${renderAvatarHtml(u, 'avatar-sm', false)}
+              <div>
+                <div style="font-weight:600;">${escapeHtml(u.display_name)}</div>
+                <div style="font-size:12px;color:var(--text-muted);">@${escapeHtml(u.username)} · 等待对方同意</div>
+              </div>
+            </div>
+            <div class="friend-row-actions">
+              <button class="btn btn-xs btn-ghost" data-f-del="${u.rel_id}">撤回</button>
+            </div>
+          </div>
+        `)
+      ].join('');
+    }
+  } else {
+    const list = state.friendsTab === 'online' ? onlineFriends : accepted;
+    if (!list.length) {
+      bodyHtml = `
+        <div style="color:var(--text-muted);padding:24px;">
+          ${state.friendsTab === 'online' ? '当前没有在线好友' : '还没有添加任何好友，点击上方「添加好友」或点最左侧 + 创建私有服务器邀请朋友吧！'}
+        </div>`;
+    } else {
+      bodyHtml = list.map(u => `
+        <div class="friend-row">
+          <div class="friend-row-left">
+            ${renderAvatarHtml(u, 'avatar-sm', true)}
+            <div>
+              <div style="font-weight:600;">${escapeHtml(u.display_name)}</div>
+              <div style="font-size:12px;color:var(--text-muted);">@${escapeHtml(u.username)}${u.custom_status ? ' · ' + escapeHtml(u.custom_status) : ''}</div>
+            </div>
+          </div>
+          <div class="friend-row-actions">
+            <button class="btn btn-xs" data-f-dm="${u.id}">💬 私信</button>
+            <button class="btn btn-xs btn-primary" data-f-call="${u.id}">📞 语音</button>
+            <button class="btn btn-xs btn-ghost" data-f-del="${u.rel_id}" title="删除好友">✕</button>
+          </div>
+        </div>
+      `).join('');
+    }
+  }
+
+  el.innerHTML = `
+    <div class="friends-tabs">
+      <button class="friends-tab${state.friendsTab === 'online' ? ' active' : ''}" data-ftab="online">在线 (${onlineFriends.length})</button>
+      <button class="friends-tab${state.friendsTab === 'all' ? ' active' : ''}" data-ftab="all">全部好友 (${accepted.length})</button>
+      <button class="friends-tab${state.friendsTab === 'pending' ? ' active' : ''}" data-ftab="pending">待处理 (${pendingCount})</button>
+      <button class="friends-tab add-tab" data-ftab="add">+ 添加好友</button>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:8px;">${bodyHtml}</div>
+  `;
+
+  el.querySelectorAll('[data-ftab]').forEach(b => b.addEventListener('click', () => {
+    state.friendsTab = b.dataset.ftab;
+    renderFriendsView();
+  }));
+
+  const sendReqBtn = el.querySelector('#f-btn-send-req');
+  if (sendReqBtn) {
+    sendReqBtn.addEventListener('click', async () => {
+      const username = el.querySelector('#f-add-username').value.trim();
+      if (!username) return;
+      try {
+        const res = await api('/friends/request', { method: 'POST', body: { username } });
+        toast(res.message || '已发送好友申请');
+        el.querySelector('#f-add-username').value = '';
+        await loadFriends();
+        renderFriendsView();
+      } catch (err) { toast(err.message); }
+    });
+  }
+
+  const quickSrv = el.querySelector('#f-btn-quick-server');
+  if (quickSrv) quickSrv.addEventListener('click', () => $('btn-add-server').click());
+
+  el.querySelectorAll('[data-f-accept]').forEach(b => b.addEventListener('click', async () => {
+    await api(`/friends/${b.dataset.fAccept}/accept`, { method: 'POST' });
+    await loadFriends();
+    renderFriendsView();
+    renderSidebar();
+    toast('已添加为好友');
+  }));
+
+  el.querySelectorAll('[data-f-del]').forEach(b => b.addEventListener('click', async () => {
+    await api(`/friends/${b.dataset.fDel}`, { method: 'DELETE' });
+    await loadFriends();
+    renderFriendsView();
+    renderSidebar();
+  }));
+
+  el.querySelectorAll('[data-f-dm]').forEach(b => b.addEventListener('click', async () => {
+    const res = await api('/dms', { method: 'POST', body: { userId: b.dataset.fDm } });
+    await loadDms();
+    await selectChannel({ id: res.channelId, name: res.peer.display_name, type: 'dm', topic: `@${res.peer.username}` });
+  }));
+
+  el.querySelectorAll('[data-f-call]').forEach(b => b.addEventListener('click', async () => {
+    const res = await api('/dms', { method: 'POST', body: { userId: b.dataset.fCall } });
+    await loadDms();
+    await selectChannel({ id: res.channelId, name: res.peer.display_name, type: 'dm', topic: `@${res.peer.username}` });
+    await voice.join(res.channelId, `与 ${res.peer.display_name} 的私密通话`);
+  }));
 }
 
 function renderMembers() {
@@ -577,7 +893,7 @@ function renderMembers() {
     for (const m of arr) {
       const btn = document.createElement('button');
       btn.className = `member-item${isOffline ? ' offline' : ''}`;
-      const roleLabel = m.role === 'owner' ? ' 👑' : m.role === 'admin' ? ' 🛡️' : '';
+      const roleLabel = m.role === 'owner' ? ' 👑' : m.role === 'admin' ? ' 🛡️' : m.role === 'mod' ? ' ⚔️' : '';
       btn.innerHTML = `
         ${renderAvatarHtml(m, 'avatar-sm', true)}
         <div class="member-info">
@@ -613,7 +929,6 @@ function renderMessages(scrollToBottom = false) {
     row.className = `msg-row${grouped ? ' grouped' : ''}${msg.pinned ? ' pinned-msg' : ''}`;
     row.dataset.msgId = msg.id;
 
-    // Reply reference
     let replyHtml = '';
     if (msg.reply_to) {
       replyHtml = msg.reply_to.deleted
@@ -621,7 +936,6 @@ function renderMessages(scrollToBottom = false) {
         : `<div class="msg-reply-ref"><span class="msg-reply-line"></span><strong style="color:${escapeHtml(msg.reply_to.author_color || '#fb923c')}">${escapeHtml(msg.reply_to.author_name)}</strong><span>${escapeHtml(msg.reply_to.content)}</span></div>`;
     }
 
-    // Attachments
     let attHtml = '';
     if (msg.attachments && msg.attachments.length > 0) {
       const items = msg.attachments.map(att => {
@@ -646,7 +960,6 @@ function renderMessages(scrollToBottom = false) {
       attHtml = `<div class="msg-attachments">${items}</div>`;
     }
 
-    // Reactions (supports Unicode AND :custom_emoji:!)
     let reactHtml = '';
     if (msg.reactions && msg.reactions.length > 0) {
       const pills = msg.reactions.map(r => {
@@ -663,7 +976,7 @@ function renderMessages(scrollToBottom = false) {
       reactHtml = `<div class="msg-reactions">${pills}</div>`;
     }
 
-    const roleBadge = msg.author.role === 'owner' ? `<span class="role-tag">群主</span>` : msg.author.role === 'admin' ? `<span class="role-tag">管理员</span>` : '';
+    const roleBadge = msg.author.role === 'owner' ? `<span class="role-tag">群主</span>` : msg.author.role === 'admin' ? `<span class="role-tag">管理员</span>` : msg.author.role === 'mod' ? `<span class="role-tag">版主</span>` : '';
     const canDelete = msg.author_id === state.me?.id || ['owner', 'admin', 'mod'].includes(state.currentServer?.my_role);
     const canEdit = msg.author_id === state.me?.id;
 
@@ -734,6 +1047,22 @@ function renderPendingAttachments() {
 
 // ==================== MESSAGE ACTIONS ====================
 $('messages-list').addEventListener('click', async (e) => {
+  // Spoiler reveal
+  const spoiler = e.target.closest('.spoiler');
+  if (spoiler) {
+    spoiler.classList.toggle('revealed');
+    return;
+  }
+
+  // Copy code block
+  const copyCode = e.target.closest('[data-copy-code]');
+  if (copyCode) {
+    const codeText = copyCode.parentElement?.querySelector('code')?.textContent || '';
+    navigator.clipboard?.writeText(codeText);
+    toast('代码已复制');
+    return;
+  }
+
   // Lightbox image
   const img = e.target.closest('[data-lightbox]');
   if (img) {
@@ -754,7 +1083,6 @@ $('messages-list').addEventListener('click', async (e) => {
     return;
   }
 
-  // Hover toolbar actions
   const btn = e.target.closest('[data-action]');
   if (!btn) return;
   const action = btn.dataset.action;
@@ -825,7 +1153,6 @@ msgInput.addEventListener('input', () => {
 
 msgInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
-    // If autocomplete is open and has items, pick first on Enter? Only on Tab!
     e.preventDefault();
     sendCurrentMessage();
   } else if (e.key === 'Tab' && !$('emoji-autocomplete').classList.contains('hidden')) {
@@ -837,7 +1164,6 @@ msgInput.addEventListener('keydown', (e) => {
   }
 });
 
-// Paste screenshot or files directly into composer
 msgInput.addEventListener('paste', async (e) => {
   const files = Array.from(e.clipboardData?.files || []);
   if (files.length > 0) {
@@ -1018,7 +1344,6 @@ async function onPickEmoji(token) {
   }
 }
 
-// Close emoji picker on outside click
 document.addEventListener('click', (e) => {
   const picker = $('emoji-picker');
   if (!picker.classList.contains('hidden')) {
@@ -1072,6 +1397,12 @@ $('btn-toggle-members').addEventListener('click', () => {
   $('btn-toggle-members').classList.toggle('active');
 });
 
+$('btn-dm-call').addEventListener('click', () => {
+  if (state.currentChannel && state.currentChannel.type === 'dm') {
+    voice.join(state.currentChannel.id, `与 ${state.currentChannel.name} 的私密通话`);
+  }
+});
+
 $('btn-mute').addEventListener('click', () => voice.toggleMute());
 $('btn-deafen').addEventListener('click', () => voice.toggleDeafen());
 $('btn-toggle-cam').addEventListener('click', () => voice.toggleCamera());
@@ -1106,20 +1437,41 @@ $('modal-backdrop').addEventListener('click', (e) => {
   if (e.target === $('modal-backdrop')) closeModal();
 });
 
-// 1. Add / Join Server Modal
+function openIncomingCallModal(channelId, caller) {
+  openModal('📞 收到语音/视频来电', `
+    <div style="text-align:center;padding:10px 0;">
+      ${renderAvatarHtml(caller, 'avatar-lg', false)}
+      <div style="font-size:17px;font-weight:700;margin-top:10px;">${escapeHtml(caller.display_name)} 正在呼叫你...</div>
+    </div>
+    <div style="display:flex;gap:8px;margin-top:8px;">
+      <button id="m-call-decline" class="btn btn-danger" style="flex:1" type="button">挂断</button>
+      <button id="m-call-accept" class="btn btn-primary" style="flex:2" type="button">接听通话</button>
+    </div>
+  `, (body) => {
+    body.querySelector('#m-call-decline').addEventListener('click', closeModal);
+    body.querySelector('#m-call-accept').addEventListener('click', async () => {
+      closeModal();
+      await loadDms();
+      await selectChannel({ id: channelId, name: caller.display_name, type: 'dm', topic: `@${caller.username}` });
+      await voice.join(channelId, `与 ${caller.display_name} 的私密通话`);
+    });
+  });
+}
+
+// 1. Add / Join Server Modal (Private Invite-Only!)
 $('btn-add-server').addEventListener('click', () => {
-  openModal('创建或加入服务器', `
+  openModal('创建私有服务器或通过邀请加入', `
     <div class="field">
-      <label>创建新服务器</label>
+      <label>创建你的私有服务器（仅受邀好友可进入）</label>
       <div class="copy-row">
         <input id="m-server-name" type="text" placeholder="例如：黑神话开黑群" />
         <button id="m-btn-create-server" class="btn btn-primary" type="button">创建</button>
       </div>
     </div>
     <div style="border-top:1px solid var(--border-subtle);padding-top:14px;" class="field">
-      <label>通过邀请码加入好友的服务器</label>
+      <label>输入邀请链接或邀请码加入好友的服务器</label>
       <div class="copy-row">
-        <input id="m-invite-code" type="text" placeholder="输入邀请码，例如 PHOENIX" />
+        <input id="m-invite-code" type="text" placeholder="粘贴邀请链接或 8 位邀请码" />
         <button id="m-btn-join-server" class="btn" type="button">加入</button>
       </div>
     </div>
@@ -1132,7 +1484,7 @@ $('btn-add-server').addEventListener('click', () => {
         state.servers.push(data.server);
         closeModal();
         await selectServer(data.server.id);
-        toast(`已创建服务器「${data.server.name}」`);
+        toast(`已创建私有服务器「${data.server.name}」，快点右上角邀请好友吧！`);
       } catch (err) { toast(err.message); }
     });
     body.querySelector('#m-btn-join-server').addEventListener('click', async () => {
@@ -1156,8 +1508,9 @@ $('btn-new-channel').addEventListener('click', () => {
     <div class="field">
       <label>频道类型</label>
       <select id="m-ch-type">
-        <option value="text"># 文字频道 (无字数限制 / Markdown / 传大文件)</option>
-        <option value="voice">🔊 语音频道 (低延迟语音 / 摄像头 / 1080p 屏幕共享)</option>
+        <option value="text"># 文字频道（无字数限制 / Markdown / 100MB 传文件）</option>
+        <option value="voice">🔊 语音频道（语音 / 摄像头 / 1080p 屏幕共享 + 内置文字聊）</option>
+        <option value="announcement">📢 公告频道（仅群主与管理员可发言）</option>
       </select>
     </div>
     <div class="field">
@@ -1168,59 +1521,211 @@ $('btn-new-channel').addEventListener('click', () => {
       <label>频道简介 (可选)</label>
       <input id="m-ch-topic" type="text" placeholder="描述这个频道的用途" />
     </div>
+    <div style="display:flex;gap:12px;align-items:center;">
+      <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;">
+        <input id="m-ch-private" type="checkbox" /> 🔒 私密频道（仅管理员可见）
+      </label>
+    </div>
+    <div class="field">
+      <label>慢速模式（发言间隔秒数，0 表示关闭）</label>
+      <input id="m-ch-slow" type="number" min="0" max="3600" value="0" />
+    </div>
     <button id="m-btn-create-ch" class="btn btn-primary btn-full" type="button">创建频道</button>
   `, (body) => {
     body.querySelector('#m-btn-create-ch').addEventListener('click', async () => {
       const type = body.querySelector('#m-ch-type').value;
       const name = body.querySelector('#m-ch-name').value.trim();
       const topic = body.querySelector('#m-ch-topic').value.trim();
+      const is_private = body.querySelector('#m-ch-private').checked;
+      const slowmode_sec = Number(body.querySelector('#m-ch-slow').value) || 0;
       if (!name) return;
       try {
         const data = await api(`/servers/${state.currentServerId}/channels`, {
           method: 'POST',
-          body: { name, type, topic }
+          body: { name, type, topic, is_private, slowmode_sec }
         });
         closeModal();
-        if (data.channel.type !== 'voice') await selectChannel(data.channel);
+        await selectChannel(data.channel);
         toast(`已创建频道「${data.channel.name}」`);
       } catch (err) { toast(err.message); }
     });
   });
 });
 
-// 3. Invite & LAN Share Modal
-$('btn-invite-share').addEventListener('click', async () => {
+// 2b. Channel Settings Modal
+function openChannelSettingsModal(ch) {
+  openModal(`频道设置：${ch.name}`, `
+    <div class="field">
+      <label>频道名称</label>
+      <input id="m-ech-name" type="text" value="${escapeHtml(ch.name)}" />
+    </div>
+    <div class="field">
+      <label>频道简介</label>
+      <input id="m-ech-topic" type="text" value="${escapeHtml(ch.topic || '')}" />
+    </div>
+    <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;">
+      <input id="m-ech-private" type="checkbox" ${ch.is_private ? 'checked' : ''} /> 🔒 私密频道（仅群主/管理员/版主可见）
+    </label>
+    <div class="field">
+      <label>慢速模式（秒，0 为关闭）</label>
+      <input id="m-ech-slow" type="number" min="0" max="3600" value="${ch.slowmode_sec || 0}" />
+    </div>
+    <div style="display:flex;gap:8px;justify-content:space-between;margin-top:6px;">
+      <button id="m-ech-del" class="btn btn-danger" type="button">删除频道</button>
+      <button id="m-ech-save" class="btn btn-primary" type="button">保存修改</button>
+    </div>
+  `, (body) => {
+    body.querySelector('#m-ech-save').addEventListener('click', async () => {
+      try {
+        await api(`/channels/${ch.id}`, {
+          method: 'PATCH',
+          body: {
+            name: body.querySelector('#m-ech-name').value.trim(),
+            topic: body.querySelector('#m-ech-topic').value.trim(),
+            is_private: body.querySelector('#m-ech-private').checked,
+            slowmode_sec: Number(body.querySelector('#m-ech-slow').value) || 0
+          }
+        });
+        closeModal();
+        toast('频道已更新');
+      } catch (err) { toast(err.message); }
+    });
+    body.querySelector('#m-ech-del').addEventListener('click', async () => {
+      if (!confirm(`确定永久删除频道「${ch.name}」及其中所有消息吗？`)) return;
+      try {
+        await api(`/channels/${ch.id}`, { method: 'DELETE' });
+        closeModal();
+        toast('频道已删除');
+      } catch (err) { toast(err.message); }
+    });
+  });
+}
+
+// 3. Invite Link Modal (Invite-Only!)
+$('btn-invite-share').addEventListener('click', () => {
   if (!state.currentServer) return;
-  const net = await api('/network-info').catch(() => ({ port: location.port || 3000, lanIps: [] }));
-  const lanUrls = (net.lanIps || []).map(ip => `http://${ip}:${net.port}`);
-  const lanHtml = lanUrls.length
-    ? lanUrls.map(url => `
-        <div class="copy-row">
-          <input type="text" value="${escapeHtml(url)}" readonly />
-          <button class="btn btn-sm" data-copy="${escapeHtml(url)}" type="button">复制</button>
-        </div>
-      `).join('')
-    : `<div style="font-size:12.5px;color:var(--text-muted)">当前访问地址：${escapeHtml(location.origin)}</div>`;
+  const inviteUrl = `${location.origin}/?invite=${state.currentServer.invite_code}`;
+  const canReset = ['owner', 'admin'].includes(state.currentServer.my_role);
 
   openModal(`邀请好友加入「${state.currentServer.name}」`, `
+    <p style="font-size:13px;color:var(--text-secondary);">你的服务器是<strong>私有</strong>的，其他人必须通过下方邀请链接或邀请码才能进入。</p>
     <div class="field">
-      <label>服务器邀请码</label>
+      <label>专属邀请链接（发给朋友，点开即可加入）</label>
       <div class="copy-row">
-        <input type="text" value="${escapeHtml(state.currentServer.invite_code)}" readonly />
-        <button class="btn btn-primary btn-sm" data-copy="${escapeHtml(state.currentServer.invite_code)}" type="button">复制邀请码</button>
+        <input id="m-inv-url" type="text" value="${escapeHtml(inviteUrl)}" readonly />
+        <button class="btn btn-primary btn-sm" id="m-copy-url" type="button">复制链接</button>
       </div>
     </div>
     <div class="field">
-      <label>局域网联机地址 (同一 Wi-Fi / Tailscale 好友打开即可注册加入)</label>
-      ${lanHtml}
+      <label>邀请码</label>
+      <div class="copy-row">
+        <input id="m-inv-code" type="text" value="${escapeHtml(state.currentServer.invite_code)}" readonly />
+        <button class="btn btn-sm" id="m-copy-code" type="button">复制邀请码</button>
+      </div>
     </div>
-    <p style="font-size:12px;color:var(--text-muted)">提示：跨公网联机可使用 Tailscale / ZeroTier 组网，或配合 Cloudflare Tunnel / Caddy 一键映射到公网域名。</p>
+    ${canReset ? `<button id="m-reset-inv" class="btn btn-ghost btn-sm" type="button">🔄 重置邀请码（使旧链接立即失效）</button>` : ''}
   `, (body) => {
-    body.querySelectorAll('[data-copy]').forEach(btn => {
-      btn.addEventListener('click', () => {
-        navigator.clipboard?.writeText(btn.dataset.copy);
-        toast('已复制到剪贴板！');
+    body.querySelector('#m-copy-url').addEventListener('click', () => {
+      navigator.clipboard?.writeText(body.querySelector('#m-inv-url').value);
+      toast('邀请链接已复制，快发给朋友吧！');
+    });
+    body.querySelector('#m-copy-code').addEventListener('click', () => {
+      navigator.clipboard?.writeText(body.querySelector('#m-inv-code').value);
+      toast('邀请码已复制！');
+    });
+    const resetBtn = body.querySelector('#m-reset-inv');
+    if (resetBtn) {
+      resetBtn.addEventListener('click', async () => {
+        try {
+          const data = await api(`/servers/${state.currentServerId}/invite/reset`, { method: 'POST' });
+          state.currentServer.invite_code = data.invite_code;
+          body.querySelector('#m-inv-code').value = data.invite_code;
+          body.querySelector('#m-inv-url').value = `${location.origin}/?invite=${data.invite_code}`;
+          toast('已生成新邀请码，旧链接已失效');
+        } catch (err) { toast(err.message); }
       });
+    }
+  });
+});
+
+// 3b. Server Settings & Bans Modal
+$('btn-server-settings').addEventListener('click', async () => {
+  if (!state.currentServer) return;
+  const isOwner = state.currentServer.my_role === 'owner';
+  const isAdmin = ['owner', 'admin'].includes(state.currentServer.my_role);
+
+  let bansHtml = '';
+  if (isAdmin) {
+    try {
+      const banData = await api(`/servers/${state.currentServerId}/bans`);
+      const bans = banData.bans || [];
+      bansHtml = bans.length
+        ? bans.map(b => `
+            <div class="friend-row">
+              <span>${escapeHtml(b.display_name)} (@${escapeHtml(b.username)})</span>
+              <button class="btn btn-xs" data-unban="${b.user_id}">解封</button>
+            </div>
+          `).join('')
+        : `<div style="font-size:12.5px;color:var(--text-muted)">暂无封禁用户</div>`;
+    } catch {}
+  }
+
+  openModal(`服务器设置：${state.currentServer.name}`, `
+    ${isAdmin ? `
+      <div class="field">
+        <label>服务器名称</label>
+        <input id="m-srv-name" type="text" value="${escapeHtml(state.currentServer.name)}" />
+      </div>
+      <div class="field">
+        <label>服务器简介</label>
+        <input id="m-srv-desc" type="text" value="${escapeHtml(state.currentServer.description || '')}" />
+      </div>
+      <button id="m-srv-save" class="btn btn-primary" type="button">保存服务器资料</button>
+      <div class="field" style="border-top:1px solid var(--border-subtle);padding-top:12px;">
+        <label>封禁名单</label>
+        ${bansHtml}
+      </div>
+    ` : `<p style="font-size:13px;color:var(--text-secondary);">你是该服务器的成员。</p>`}
+    <div style="border-top:1px solid var(--border-subtle);padding-top:12px;display:flex;justify-content:flex-end;">
+      ${isOwner
+        ? `<button id="m-srv-delete" class="btn btn-danger" type="button">解散并删除服务器</button>`
+        : `<button id="m-srv-leave" class="btn btn-danger" type="button">退出服务器</button>`
+      }
+    </div>
+  `, (body) => {
+    body.querySelector('#m-srv-save')?.addEventListener('click', async () => {
+      try {
+        await api(`/servers/${state.currentServerId}`, {
+          method: 'PATCH',
+          body: {
+            name: body.querySelector('#m-srv-name').value.trim(),
+            description: body.querySelector('#m-srv-desc').value.trim()
+          }
+        });
+        closeModal();
+        toast('服务器设置已保存');
+      } catch (err) { toast(err.message); }
+    });
+
+    body.querySelectorAll('[data-unban]').forEach(b => b.addEventListener('click', async () => {
+      await api(`/servers/${state.currentServerId}/bans/${b.dataset.unban}`, { method: 'DELETE' });
+      toast('已解封该用户');
+      closeModal();
+    }));
+
+    body.querySelector('#m-srv-leave')?.addEventListener('click', async () => {
+      if (!confirm(`确定退出服务器「${state.currentServer.name}」吗？退出后需要重新受邀才能加入。`)) return;
+      await api(`/servers/${state.currentServerId}/leave`, { method: 'POST' });
+      state.servers = state.servers.filter(s => s.id !== state.currentServerId);
+      closeModal();
+      await openDmHome();
+      toast('已退出服务器');
+    });
+
+    body.querySelector('#m-srv-delete')?.addEventListener('click', async () => {
+      if (!confirm(`确定永久解散服务器「${state.currentServer.name}」吗？此操作不可恢复！`)) return;
+      await api(`/servers/${state.currentServerId}`, { method: 'DELETE' });
+      closeModal();
     });
   });
 });
@@ -1372,8 +1877,14 @@ $('btn-open-profile').addEventListener('click', () => {
   });
 });
 
-// 6. Member Profile -> Quick DM
+// 6. Member Profile + Moderation (Roles / Kick / Ban / Friend / DM)
 function openMemberProfileModal(member) {
+  const rank = { owner: 3, admin: 2, mod: 1, member: 0 };
+  const myRank = rank[state.currentServer?.my_role || 'member'];
+  const targetRank = rank[member.role || 'member'];
+  const canMod = member.id !== state.me?.id && myRank > targetRank && myRank >= 1;
+  const canAdmin = member.id !== state.me?.id && myRank > targetRank && myRank >= 2;
+
   openModal(member.display_name, `
     <div style="display:flex;align-items:center;gap:14px;">
       ${renderAvatarHtml(member, 'avatar-lg', true)}
@@ -1384,50 +1895,72 @@ function openMemberProfileModal(member) {
       </div>
     </div>
     ${member.bio ? `<p style="font-size:13px;color:var(--text-secondary)">${escapeHtml(member.bio)}</p>` : ''}
-    ${member.id !== state.me?.id ? `<button id="m-btn-dm-member" class="btn btn-primary btn-full" type="button">💬 发送私信</button>` : ''}
+    ${member.id !== state.me?.id ? `
+      <div style="display:flex;gap:8px;">
+        <button id="m-btn-dm-member" class="btn btn-primary" style="flex:1" type="button">💬 发私信</button>
+        <button id="m-btn-add-friend" class="btn" style="flex:1" type="button">👥 加好友</button>
+      </div>
+    ` : ''}
+    ${canAdmin ? `
+      <div class="field" style="border-top:1px solid var(--border-subtle);padding-top:12px;">
+        <label>身份组管理</label>
+        <div class="copy-row">
+          <select id="m-role-select" style="flex:1">
+            <option value="member" ${member.role === 'member' ? 'selected' : ''}>普通成员</option>
+            <option value="mod" ${member.role === 'mod' ? 'selected' : ''}>⚔️ 版主 (管理消息/踢人)</option>
+            ${myRank >= 3 ? `<option value="admin" ${member.role === 'admin' ? 'selected' : ''}>🛡️ 管理员 (全部管理权限)</option>` : ''}
+          </select>
+          <button id="m-btn-save-role" class="btn btn-sm" type="button">保存</button>
+        </div>
+      </div>
+    ` : ''}
+    ${canMod ? `
+      <div style="display:flex;gap:8px;padding-top:4px;">
+        <button id="m-btn-kick" class="btn btn-ghost btn-sm" style="flex:1;color:var(--amber)" type="button">踢出服务器</button>
+        ${canAdmin ? `<button id="m-btn-ban" class="btn btn-danger btn-sm" style="flex:1" type="button">封禁 (禁止再进)</button>` : ''}
+      </div>
+    ` : ''}
   `, (body) => {
-    const dmBtn = body.querySelector('#m-btn-dm-member');
-    if (dmBtn) {
-      dmBtn.addEventListener('click', async () => {
-        const data = await api('/dms', { method: 'POST', body: { userId: member.id } });
-        closeModal();
-        await openDmHome();
-        await selectChannel({ id: data.channelId, name: data.peer.display_name, type: 'dm', topic: `@${data.peer.username}` });
-      });
-    }
-  });
-}
+    body.querySelector('#m-btn-dm-member')?.addEventListener('click', async () => {
+      const data = await api('/dms', { method: 'POST', body: { userId: member.id } });
+      closeModal();
+      await loadDms();
+      await selectChannel({ id: data.channelId, name: data.peer.display_name, type: 'dm', topic: `@${data.peer.username}` });
+    });
 
-// 7. Start DM Modal
-async function openStartDmModal() {
-  const data = await api('/users/search?q=');
-  const users = data.users || [];
-  const rows = users.length
-    ? users.map(u => `
-        <button class="member-item" data-dm-uid="${u.id}" type="button">
-          ${renderAvatarHtml(u, 'avatar-sm', true)}
-          <div class="member-info">
-            <div class="member-name">${escapeHtml(u.display_name)}</div>
-            <div class="member-status-text">@${escapeHtml(u.username)}</div>
-          </div>
-        </button>
-      `).join('')
-    : `<div style="color:var(--text-muted);text-align:center;padding:16px;">暂无其他已注册用户，快把局域网地址发给朋友来注册吧！</div>`;
+    body.querySelector('#m-btn-add-friend')?.addEventListener('click', async () => {
+      try {
+        const res = await api('/friends/request', { method: 'POST', body: { userId: member.id } });
+        toast(res.message || '已发送好友申请');
+      } catch (err) { toast(err.message); }
+    });
 
-  openModal('发起私信', `<div style="display:flex;flex-direction:column;gap:4px;">${rows}</div>`, (body) => {
-    body.querySelectorAll('[data-dm-uid]').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const res = await api('/dms', { method: 'POST', body: { userId: btn.dataset.dmUid } });
+    body.querySelector('#m-btn-save-role')?.addEventListener('click', async () => {
+      const role = body.querySelector('#m-role-select').value;
+      try {
+        await api(`/servers/${state.currentServerId}/members/${member.id}/role`, { method: 'PATCH', body: { role } });
         closeModal();
-        await loadDms();
-        renderSidebar();
-        await selectChannel({ id: res.channelId, name: res.peer.display_name, type: 'dm', topic: `@${res.peer.username}` });
-      });
+        toast('身份组已更新');
+      } catch (err) { toast(err.message); }
+    });
+
+    body.querySelector('#m-btn-kick')?.addEventListener('click', async () => {
+      if (!confirm(`确定将 ${member.display_name} 踢出服务器吗？`)) return;
+      await api(`/servers/${state.currentServerId}/members/${member.id}/kick`, { method: 'POST' });
+      closeModal();
+      toast(`已踢出 ${member.display_name}`);
+    });
+
+    body.querySelector('#m-btn-ban')?.addEventListener('click', async () => {
+      if (!confirm(`确定封禁 ${member.display_name} 吗？封禁后即使有邀请码也无法再进入。`)) return;
+      await api(`/servers/${state.currentServerId}/members/${member.id}/ban`, { method: 'POST', body: {} });
+      closeModal();
+      toast(`已封禁 ${member.display_name}`);
     });
   });
 }
 
-// 8. Edit Message Modal
+// 7. Edit Message Modal
 function openEditMessageModal(msg) {
   openModal('编辑消息 (无字数限制)', `
     <textarea id="m-edit-content" rows="6">${escapeHtml(msg.content)}</textarea>
@@ -1447,4 +1980,6 @@ function openEditMessageModal(msg) {
 // ==================== INIT ====================
 if (state.token) {
   bootApp();
+} else {
+  checkAuthInviteBanner();
 }
